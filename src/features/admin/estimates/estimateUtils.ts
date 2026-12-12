@@ -267,6 +267,10 @@ function resolveDisplayWorkflowStatus(
     return null;
   }
 
+  if (explicitWorkflowStatus === "site_visit_completed") {
+    return hasPublishedFinalEstimate ? "final_quote_sent" : "site_visit_completed";
+  }
+
   if (hasActiveSiteVisitAppointment) {
     return "site_visit_scheduled";
   }

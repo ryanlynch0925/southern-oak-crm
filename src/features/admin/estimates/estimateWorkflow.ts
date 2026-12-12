@@ -330,12 +330,16 @@ export function resolveEffectiveEstimateWorkflowStage(
     return currentStatusStage.id;
   }
 
-  if (ticket.siteVisitAppointment) {
-    return "site_visit_scheduled";
-  }
-
   if (hasPublishedFinalEstimateVersion(ticket)) {
     return "final_quote_sent";
+  }
+
+  if (currentStatusStage?.id === "site_visit_completed" || workflowStage?.id === "site_visit_completed") {
+    return "site_visit_completed";
+  }
+
+  if (ticket.siteVisitAppointment) {
+    return "site_visit_scheduled";
   }
 
   if (currentStatusStage?.id && currentStatusStage.id !== "final_quote_sent") {

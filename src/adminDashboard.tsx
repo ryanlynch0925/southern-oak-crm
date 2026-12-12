@@ -1188,6 +1188,7 @@ function TicketDetailView({
   onBack,
   onRefreshJobs,
   onUpdateTicket,
+  onCompleteSiteVisit,
   onOpenSchedule,
   onScheduleSiteVisit,
   onViewSiteVisitCalendar,
@@ -1489,7 +1490,9 @@ function TicketDetailView({
     setSiteVisitError("");
 
     try {
-      const savedTicket = await onUpdateTicket(updatedTicket);
+      const savedTicket = status === "Site Visit Completed"
+        ? await onCompleteSiteVisit(updatedTicket)
+        : await onUpdateTicket(updatedTicket);
 
       if (!isCurrentMutationRequest(requestId)) {
         return;
@@ -4478,6 +4481,48 @@ export default function AdminWorkspace({
     return savedTicket || updated;
   };
 
+  const completeSiteVisit = async updatedTicket => {
+    if (!canManageSchedule) {
+      throw new Error("You do not have permission to complete site visits.");
+    }
+
+    if (!updatedTicket?.databaseId) {
+      throw new Error("This estimate is missing its database ID, so the site visit cannot be completed.");
+    }
+
+    const activeScheduleRow = findActiveSiteVisitScheduleRow(updatedTicket.databaseId);
+    const linkedAppointment = updatedTicket.siteVisitAppointment || null;
+    const eventId = activeScheduleRow?.id || linkedAppointment?.eventId || "";
+    const previousEventStatus = activeScheduleRow?.status || linkedAppointment?.status || "";
+    const hasActiveLinkedEvent = eventId
+      && ACTIVE_SITE_VISIT_DATABASE_STATUSES.includes(previousEventStatus);
+
+    if (!hasActiveLinkedEvent) {
+      return updateTicket(updatedTicket);
+    }
+
+    await updateScheduleEvent(eventId, { status: "completed" });
+
+    try {
+      return await updateTicket(updatedTicket);
+    } catch (estimateUpdateError) {
+      try {
+        await updateScheduleEvent(eventId, { status: previousEventStatus });
+      } catch (rollbackError) {
+        console.error("Unable to restore site visit calendar status after estimate completion failed:", rollbackError);
+        const estimateMessage = estimateUpdateError instanceof Error
+          ? estimateUpdateError.message
+          : "The estimate workflow update failed.";
+        const rollbackMessage = rollbackError instanceof Error
+          ? rollbackError.message
+          : "The calendar event rollback also failed.";
+        throw new Error(`${estimateMessage} The site visit event was marked completed, but its previous status could not be restored: ${rollbackMessage}`);
+      }
+
+      throw estimateUpdateError;
+    }
+  };
+
   const syncTicketFromDatabase = async estimateDatabaseId => {
     if (!estimateDatabaseId) {
       return null;
@@ -5756,6 +5801,7 @@ export default function AdminWorkspace({
           onBack={() => setSelectedTicketId(null)}
           onRefreshJobs={refreshJobs}
           onUpdateTicket={updateTicket}
+          onCompleteSiteVisit={completeSiteVisit}
           onOpenSchedule={openResidentialSchedule}
           onScheduleSiteVisit={saveSiteVisitSchedule}
           onViewSiteVisitCalendar={openSiteVisitOnCalendar}

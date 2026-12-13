@@ -20,9 +20,7 @@ export interface JobUpdatePayload {
 }
 
 export interface BuilderJobDraft {
-  builder: JobBuilderReference & {
-    phone?: string;
-  };
+  builder: JobBuilderReference;
   community: string;
   lotNumber: string;
   jobAddress: string;
@@ -61,16 +59,6 @@ function isMissingPurchaseOrderNumberError(error: unknown) {
   const summary = summarizeSupabaseError(error);
   const text = `${summary.message || ""} ${summary.details || ""}`.toLowerCase();
   return summary.code === "42703" && text.includes("purchase_order_number");
-}
-
-function isMissingBuilderJobFieldsError(error: unknown) {
-  const summary = summarizeSupabaseError(error);
-  const text = `${summary.message || ""} ${summary.details || ""}`.toLowerCase();
-  return summary.code === "42703" && (
-    text.includes("builder_id")
-    || text.includes("community")
-    || text.includes("lot_number")
-  );
 }
 
 function throwJobServiceError(context: string, error: unknown): never {
@@ -248,74 +236,19 @@ export async function updateJob(jobId: string, payload: JobUpdatePayload) {
   return fetchJobById(jobId);
 }
 
-async function findOrCreateBuilderCustomer(builder: BuilderJobDraft["builder"]) {
-  const { data: existingCustomer, error: lookupError } = await supabase
-    .from("customers")
-    .select("id")
-    .eq("customer_type", "builder")
-    .eq("company_name", builder.name)
-    .maybeSingle();
-
-  if (lookupError) {
-    throwJobServiceError(`Unable to locate builder customer for ${builder.name}`, lookupError);
-  }
-
-  if (existingCustomer?.id) {
-    return existingCustomer.id;
-  }
-
-  const { data: createdCustomer, error: createError } = await supabase
-    .from("customers")
-    .insert({
-      first_name: builder.name,
-      last_name: null,
-      company_name: builder.name,
-      phone: builder.phone || null,
-      customer_type: "builder",
-      notes: null,
-    })
-    .select("id")
-    .single();
-
-  if (createError) {
-    throwJobServiceError(`Unable to create builder customer for ${builder.name}`, createError);
-  }
-
-  return createdCustomer.id;
-}
-
 export async function createBuilderJob(draft: BuilderJobDraft) {
   if (!draft.builder.databaseId) {
-    throw new Error("The selected builder is missing its database ID, so the builder job cannot be created.");
+    throw new Error("The selected builder is missing its database ID, so this lot cannot be created.");
   }
 
-  const customerId = await findOrCreateBuilderCustomer(draft.builder);
+  const { data, error } = await supabase.rpc("create_operations_builder_lot", {
+    builder_key: draft.builder.databaseId,
+    community_name: draft.community,
+    lot_label: draft.lotNumber,
+    job_location: draft.jobAddress,
+    job_notes: draft.notes,
+  });
 
-  const { data, error } = await supabase
-    .from("jobs")
-    .insert({
-      customer_id: customerId,
-      estimate_id: null,
-      builder_id: draft.builder.databaseId,
-      job_name: `${draft.builder.name}${draft.lotNumber ? ` Lot ${draft.lotNumber}` : " Builder Job"}`,
-      job_address: draft.jobAddress.trim() || null,
-      job_type: "slab",
-      status: "unscheduled",
-      description: "Builder slab workflow",
-      notes: draft.notes.trim() || null,
-      community: draft.community.trim() || null,
-      lot_number: draft.lotNumber.trim() || null,
-    })
-    .select("id")
-    .single();
-
-  if (error) {
-    if (isMissingBuilderJobFieldsError(error)) {
-      throw new Error("Builder job fields are not available yet. Run supabase-sql/018_builder_job_fields.sql in Supabase before creating builder jobs.");
-    }
-
-    throwJobServiceError(`Unable to create builder job for ${draft.builder.name}`, error);
-  }
-
-  return fetchJobById(data.id);
+  if (error) throwJobServiceError("Unable to create builder lot", error);
+  return fetchJobById(data);
 }

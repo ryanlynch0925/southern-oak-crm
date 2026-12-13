@@ -23,6 +23,7 @@ const finalizeEstimate = (
 
 export function calcEst(form: EstimateForm, pricing: EstimatePricing): EstimateResult {
   const type = form.type;
+  if (type === "asphalt") throw new Error("Automatic asphalt pricing is unavailable.");
   let sqft = 0;
   let low = 0;
   let high = 0;

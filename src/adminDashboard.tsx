@@ -1,6 +1,6 @@
 ﻿import { useEffect, useMemo, useState } from "react";
-import { useRef } from "react";
-
+import { useRef, type CSSProperties } from "react";
+import { InquiryQueue, StaffPhotos } from "./features/intake/StaffIntake";
 import FinanceDashboard from "./adminFinanceDashboard";
 import { supabase } from "./lib/supabase";
 import BuildersSection from "./features/admin/builders/BuildersSection";
@@ -8,7 +8,8 @@ import BuilderRecordModal from "./features/admin/builders/BuilderRecordModal";
 import { BUILDER_COLOR_PALETTE, BUILDER_PHASES, BUILDER_SLAB_WORKFLOW, sortBuilderPhases } from "./features/admin/builders/builderUtils";
 import { canAccessFinance, canAccessEstimates, canManageCalendar, canViewCalendar, hasFullAccess } from "./features/admin/auth/roles";
 import { fetchProfileDisplayNames } from "./features/admin/calendar/calendarService";
-import { ACTIVE_SITE_VISIT_DATABASE_STATUSES } from "./features/admin/calendar/calendarTypes";
+import { ACTIVE_SITE_VISIT_DATABASE_STATUSES, type CalendarEvent } from "./features/admin/calendar/calendarTypes";
+import { completeScheduleSiteVisit, saveBuilderScheduleBatch } from "./features/admin/calendar/calendarService";
 import { calendarStatusToDatabaseStatus, databaseStatusToCalendarStatus, toDatabaseBuilderStep, toUiBuilderPhaseKey } from "./features/admin/calendar/calendarUtils";
 import CrewsSection from "./features/admin/crews/CrewsSection";
 import FinalEstimatePanel from "./features/admin/estimates/FinalEstimatePanel";
@@ -22,7 +23,7 @@ import {
 } from "./features/admin/estimates/estimateWorkflow";
 import { databaseEstimateToTicket, mapTicketStatusToWorkflowStatus } from "./features/admin/estimates/estimateUtils";
 import { appCrewToDatabaseCrew, databaseCrewToAppCrew, normalizeCrew } from "./features/admin/crews/crewMappers";
-import { buildBuilderEvents, buildCalendarEvents, buildResidentialEvents, findCrewById, getCrewNumber } from "./features/admin/crews/crewUtils";
+import { buildBuilderEvents, buildResidentialEvents, findCrewById, getCrewNumber } from "./features/admin/crews/crewUtils";
 import { buildCustomerSearchText, formatCustomerDisplayName, formatCustomerEmailLink, formatCustomerPhoneLink, formatCustomerTypeLabel, normalizeCustomerText } from "./features/admin/customers/customerService";
 import { useBuilders } from "./features/admin/hooks/useBuilders";
 import { useCustomers } from "./features/admin/hooks/useCustomers";
@@ -141,7 +142,11 @@ function getErrorInputStyle(hasError, overrides = {}) {
   };
 }
 
-function FormValidationMessage({ message, id, style = {} }) {
+function FormValidationMessage({ message, id, style = {} }: {
+  message: string;
+  id?: string;
+  style?: CSSProperties;
+}) {
   if (!message) {
     return null;
   }
@@ -448,13 +453,6 @@ const getCustomerJobDisplayName = job => {
 };
 const getCustomerJobReference = job => job.schedule_type === "residential" ? (job.work_order_number || EMPTY_FIELD) : EMPTY_FIELD;
 const getCustomerJobScheduledLabel = job => job.scheduled_date ? `${fmtDate(job.scheduled_date)} · ${job.scheduled_time || EMPTY_FIELD}` : EMPTY_FIELD;
-const suggestResidentialDuration = ticket => {
-  if ((ticket.sqft || 0) >= 1800) return 2;
-  if ((ticket.sqft || 0) >= 900) return 1;
-  if ((ticket.sqft || 0) >= 350) return 0.75;
-  if ((ticket.sqft || 0) >= 150) return 0.5;
-  return 0.25;
-};
 const buildCapacitySegments = total => {
   let remaining = Number(total || 0);
   const parts = [];
@@ -474,7 +472,7 @@ function Logo({ sm = false }) {
   );
 }
 
-function Pill({ status, label }) {
+function Pill({ status, label }: { status: string; label?: string }) {
   const cfg = STATUS_STYLES[status] || { c: "#555", bg: "#eee" };
   return <span className="status-pill" style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", padding: "5px 10px", borderRadius: 999, background: cfg.bg, color: cfg.c, fontWeight: 700, fontSize: ".68rem", lineHeight: 1, whiteSpace: "nowrap", width: "fit-content", height: "auto" }}>{label || getEstimateStatusDisplayLabel(status) || status}</span>;
 }
@@ -626,12 +624,14 @@ function buildDefaultJobs() {
   ];
 }
 
-function detectCrewConflicts({ candidateEvents, jobs = [], crews, ignoreEventIds = [], existingEvents = null }) {
-  const scheduledEvents = (existingEvents || buildCalendarEvents(jobs))
-    .filter(event => !ignoreEventIds.includes(event.id) && event.counts_toward_crew);
+function detectCrewConflicts({ candidateEvents, crews, existingEvents }) {
+  const countsTowardCrew = event => event.counts_toward_crew && !["Completed", "Cancelled"].includes(event.status);
+  const scheduledEvents = [...existingEvents, ...candidateEvents].filter(countsTowardCrew);
   const conflicts = [];
-  candidateEvents.filter(event => event.counts_toward_crew && event.crew_id && event.date).forEach(candidate => {
-    const sameDay = scheduledEvents.filter(event => event.crew_id === candidate.crew_id && event.date === candidate.date);
+  candidateEvents.filter(event => countsTowardCrew(event) && event.crew_id && event.date).forEach(candidate => {
+    const sameDay = scheduledEvents.filter(event =>
+      event !== candidate && event.crew_id === candidate.crew_id && event.date === candidate.date
+    );
     const crew = findCrewById(crews, candidate.crew_id);
     const load = sameDay.reduce((sum, event) => sum + Number(event.capacity_used || 0), 0) + Number(candidate.capacity_used || 0);
     const limit = Number(crew?.dailyCapacity || 1);
@@ -1043,7 +1043,7 @@ function EstimateTicketsSection({ tickets, ticketsLoading = false, ticketsError 
       const term = search.toLowerCase();
       list = list.filter(item => item.name.toLowerCase().includes(term) || item.city.toLowerCase().includes(term) || item.ptype.toLowerCase().includes(term) || item.id.toLowerCase().includes(term));
     }
-    if (sortBy === "date") list = [...list].sort((a, b) => new Date(b.at) - new Date(a.at));
+    if (sortBy === "date") list = [...list].sort((a, b) => new Date(b.at).getTime() - new Date(a.at).getTime());
     if (sortBy === "amount") list = [...list].sort((a, b) => (b.rHigh || 0) - (a.rHigh || 0));
     if (sortBy === "followup") list = [...list].sort((a, b) => (a.followUp || "").localeCompare(b.followUp || ""));
     return list;
@@ -1132,7 +1132,7 @@ function EstimateTicketsSection({ tickets, ticketsLoading = false, ticketsError 
                 </div>
                 <div className="estimate-ticket-cell">
                   <div className="estimate-ticket-label">Estimate</div>
-                  <div style={{ fontSize: ".86rem", fontWeight: 700, color: B.dark }}>{fmtMoney(ticket.quote) !== "-" ? fmtMoney(ticket.quote) : `${fmtMoney(ticket.rLow)} - ${fmtMoney(ticket.rHigh)}`}</div>
+                  <div style={{ fontSize: ".86rem", fontWeight: 700, color: B.dark }}>{fmtMoney(ticket.quote) !== "-" ? fmtMoney(ticket.quote) : (ticket.ptype === "asphalt" ? "Manual quote review" : `${fmtMoney(ticket.rLow)} - ${fmtMoney(ticket.rHigh)}`)}</div>
                 </div>
                 <div className="estimate-ticket-cell">
                   <div className="estimate-ticket-label">Follow-up</div>
@@ -1674,9 +1674,9 @@ function TicketDetailView({
                 onRefreshTicket={refreshTicketFromDatabase}
               />
             </div>
-
+            <StaffPhotos role={appRole} estimateId={t.databaseId} key={t.databaseId} />
             {t.files && t.files.length > 0 && <Card>
-              <h3 style={{ fontSize: ".82rem", fontWeight: 700, color: B.dark, textTransform: "uppercase", letterSpacing: .5, marginBottom: 12 }}><i className="ti ti-paperclip" style={{ marginRight: 6, color: B.bronze }} aria-hidden="true" />Files Uploaded ({t.files.length})</h3>
+              <h3 style={{ fontSize: ".82rem", fontWeight: 700, color: B.dark, textTransform: "uppercase", letterSpacing: .5, marginBottom: 12 }}><i className="ti ti-paperclip" style={{ marginRight: 6, color: B.bronze }} aria-hidden="true" />Legacy filenames only ({t.files.length})</h3>
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                 {t.files.map((file, idx) => (
                   <div key={idx} style={{ display: "flex", alignItems: "center", gap: 8, padding: "6px 10px", background: B.sandD, borderRadius: 6 }}>
@@ -1883,7 +1883,7 @@ function TicketDetailView({
               <h3 style={{ fontSize: ".82rem", fontWeight: 700, color: B.dark, textTransform: "uppercase", letterSpacing: .5, marginBottom: 12 }}><i className="ti ti-coin" style={{ marginRight: 6, color: B.bronze }} aria-hidden="true" />Pricing</h3>
               <div style={{ marginBottom: 12 }}>
                 <div style={{ fontSize: ".72rem", color: B.gray, marginBottom: 2 }}>Rough estimate range</div>
-                <div style={{ fontWeight: 700, color: B.dark, fontSize: "1rem" }}>{fmtMoney(t.rLow)} - {fmtMoney(t.rHigh)}</div>
+                <div style={{ fontWeight: 700, color: B.dark, fontSize: "1rem" }}>{t.ptype === "asphalt" ? "Manual quote review" : `${fmtMoney(t.rLow)} - ${fmtMoney(t.rHigh)}`}</div>
               </div>
               <div>
                 <label style={{ display: "block", fontSize: ".76rem", fontWeight: 700, color: B.dark, marginBottom: 4 }}>Follow-up date</label>
@@ -2035,35 +2035,30 @@ function CalendarSection({
   onPendingResidentialDraftChange,
   onSavePendingResidentialSchedule,
   onCancelPendingResidentialSchedule,
-  pendingBuilderSchedule,
-  onPendingBuilderScheduleChange,
-  onSavePendingBuilderSchedule,
-  onCancelPendingBuilderSchedule,
   readOnly = false,
   loading = false,
   error = "",
   residentialValidation = null,
   onResidentialValidationReset = () => {},
-  builderValidation = null,
-  onBuilderValidationReset = () => {},
 }) {
   const [view, setView] = useState("month");
   const [anchorDate, setAnchorDate] = useState(todayIso());
   const [filters, setFilters] = useState({ crewId: "All", builderId: "All", scheduleType: "All", jobType: "All", status: "All" });
-  const schedulingLocked = !readOnly && (!!pendingResidentialDraft || !!pendingBuilderSchedule);
-  const activeDraftDate = pendingResidentialDraft?.scheduled_date || pendingBuilderSchedule?.scheduled_date || "";
+  const schedulingLocked = !readOnly && (!!pendingResidentialDraft);
+  const activeDraftDate = pendingResidentialDraft?.scheduled_date || "";
+  const calendarEvents: CalendarEvent[] = events;
   const builderNames = useMemo(
-    () => [...new Set(events.map((event) => event.builder_name).filter(Boolean))].sort((first, second) => first.localeCompare(second)),
-    [events]
+    () => [...new Set(calendarEvents.map(event => event.builder_name).filter(Boolean))].sort((first, second) => first.localeCompare(second)),
+    [calendarEvents]
   );
 
   useEffect(() => {
-    const activeDraft = pendingResidentialDraft || pendingBuilderSchedule;
+    const activeDraft = pendingResidentialDraft;
     if (activeDraft?.scheduled_date) {
       setAnchorDate(activeDraft.scheduled_date);
       setFilters(prev => ({ ...prev, scheduleType: prev.scheduleType === "builder_slab" ? "All" : prev.scheduleType }));
     }
-  }, [pendingResidentialDraft?.scheduled_date, pendingBuilderSchedule?.scheduled_date]);
+  }, [pendingResidentialDraft?.scheduled_date]);
 
   useEffect(() => {
     if (focusDate) {
@@ -2079,12 +2074,7 @@ function CalendarSection({
     requestAnimationFrame(() => document.getElementById(targetId)?.focus());
   }, [residentialValidation?.field, pendingResidentialDraft?.scheduleEventDatabaseId]);
 
-  useEffect(() => {
-    if (!builderValidation?.field) return;
-    requestAnimationFrame(() => document.getElementById(`builder-schedule-${builderValidation.field}`)?.focus());
-  }, [builderValidation?.field]);
-
-  const filtered = events.filter(event => {
+  const filtered = calendarEvents.filter(event => {
     if (filters.crewId !== "All" && event.crew_id !== filters.crewId) return false;
     if (filters.builderId !== "All" && event.builder_name !== filters.builderId) return false;
     if (filters.scheduleType !== "All" && event.schedule_type !== filters.scheduleType) return false;
@@ -2129,10 +2119,6 @@ function CalendarSection({
       onResidentialValidationReset();
       onPendingResidentialDraftChange({ ...pendingResidentialDraft, scheduled_date: iso });
     }
-    if (pendingBuilderSchedule) {
-      onBuilderValidationReset();
-      onPendingBuilderScheduleChange({ ...pendingBuilderSchedule, scheduled_date: iso });
-    }
   };
   const rangeLabel = view === "month"
     ? new Date(`${anchorDate}T12:00:00`).toLocaleDateString("en-US", { month: "long", year: "numeric" })
@@ -2141,7 +2127,6 @@ function CalendarSection({
       : fmtDate(anchorDate);
   const residentialExistingReason = String(pendingResidentialDraft?.last_reschedule_reason || "").trim();
   const residentialSummaryError = residentialValidation && !residentialValidation.field ? residentialValidation.message : "";
-  const builderSummaryError = builderValidation && !builderValidation.field ? builderValidation.message : "";
   const getEventTitle = event => event.customer_name || event.builder_name || event.title;
   const getEventSubtitle = event => (
     event.schedule_type === "builder_slab"
@@ -2155,10 +2140,6 @@ function CalendarSection({
   const handleResidentialDraftChange = patch => {
     onResidentialValidationReset();
     onPendingResidentialDraftChange({ ...pendingResidentialDraft, ...patch });
-  };
-  const handleBuilderDraftChange = patch => {
-    onBuilderValidationReset();
-    onPendingBuilderScheduleChange({ ...pendingBuilderSchedule, ...patch });
   };
 
   return (
@@ -2375,24 +2356,14 @@ function CalendarSection({
                 </select>
                 {residentialValidation?.field === "crew_id" && <div style={{ fontSize: ".72rem", color: VALIDATION_COLOR, marginTop: 6, fontWeight: 700 }}>{residentialValidation.message}</div>}
               </div>
-              <div className="calendar-side-panel-grid">
-                <div>
-                  <label htmlFor="residential-schedule-estimated_duration" style={labelStyle}>Estimated duration (days)</label>
-                  <input id="residential-schedule-estimated_duration" style={INP} type="number" step="0.25" value={pendingResidentialDraft.estimated_duration} onChange={e => handleResidentialDraftChange({ estimated_duration: Number(e.target.value || 0.25) })} />
-                </div>
-                <div>
-                  <label htmlFor="residential-schedule-day_capacity_used" style={labelStyle}>Day capacity used</label>
-                  <input id="residential-schedule-day_capacity_used" style={INP} type="number" step="0.25" value={pendingResidentialDraft.day_capacity_used} onChange={e => handleResidentialDraftChange({ day_capacity_used: Number(e.target.value || 0.25) })} />
-                </div>
-              </div>
               <div>
                 <label htmlFor="residential-schedule-work_order_number" style={labelStyle}>PO number</label>
-                <input id="residential-schedule-work_order_number" style={INP} value={pendingResidentialDraft.work_order_number} onChange={e => handleResidentialDraftChange({ work_order_number: e.target.value })} />
+                <input id="residential-schedule-work_order_number" style={INP} value={pendingResidentialDraft.work_order_number} readOnly />
               </div>
               <div>
                 <label htmlFor="residential-schedule-status" style={labelStyle}>Status</label>
                 <select id="residential-schedule-status" style={{ ...INP, cursor: "pointer" }} value={pendingResidentialDraft.status} onChange={e => handleResidentialDraftChange({ status: e.target.value })}>
-                  {JOB_STATUSES.map(status => <option key={status} value={status}>{status}</option>)}
+                  {JOB_STATUSES.filter(status => status !== "Ready to Schedule").map(status => <option key={status} value={status}>{status}</option>)}
                 </select>
               </div>
               {!!pendingResidentialDraft.scheduleEventDatabaseId && (
@@ -2411,37 +2382,6 @@ function CalendarSection({
               <div className="calendar-side-panel-actions">
                 <Btn v="outline" onClick={onCancelPendingResidentialSchedule}>Cancel</Btn>
                 <Btn v="green" onClick={() => onSavePendingResidentialSchedule(pendingResidentialDraft)}>Save Scheduled Job</Btn>
-              </div>
-            </div>
-          </Card>
-        )}
-        {!readOnly && pendingBuilderSchedule && (
-          <Card className="calendar-side-panel admin-section-card" style={{ alignSelf: "start", position: "sticky", top: 18 }}>
-            <div className="calendar-side-panel-header">
-              <div style={{ fontSize: ".82rem", fontWeight: 700, color: B.dark, textTransform: "uppercase", letterSpacing: .5 }}>Schedule Builder Job</div>
-              <div style={{ fontSize: ".92rem", fontWeight: 700, color: B.dark }}>{pendingBuilderSchedule.builder_name}</div>
-              <div style={{ fontSize: ".76rem", color: B.gray }}>{[pendingBuilderSchedule.community, pendingBuilderSchedule.lot_number ? `Lot ${pendingBuilderSchedule.lot_number}` : ""].filter(Boolean).join(" · ")}</div>
-            </div>
-            <FormValidationMessage message={builderSummaryError} style={{ marginBottom: 12 }} />
-            <div className="calendar-side-panel-form">
-              <div>
-                <label htmlFor="builder-schedule-scheduled_date" style={labelStyle}>Start date</label>
-                <input id="builder-schedule-scheduled_date" aria-invalid={builderValidation?.field === "scheduled_date" || undefined} style={getErrorInputStyle(builderValidation?.field === "scheduled_date")} type="date" value={pendingBuilderSchedule.scheduled_date} onChange={e => handleBuilderDraftChange({ scheduled_date: e.target.value })} />
-                {builderValidation?.field === "scheduled_date" && <div style={{ fontSize: ".72rem", color: VALIDATION_COLOR, marginTop: 6, fontWeight: 700 }}>{builderValidation.message}</div>}
-              </div>
-              <div>
-                <label htmlFor="builder-schedule-scheduled_time" style={labelStyle}>Start time</label>
-                <input id="builder-schedule-scheduled_time" style={INP} type="time" value={pendingBuilderSchedule.scheduled_time} onChange={e => handleBuilderDraftChange({ scheduled_time: e.target.value })} />
-              </div>
-              <div>
-                <label htmlFor="builder-schedule-crew_id" style={labelStyle}>Crew</label>
-                <select id="builder-schedule-crew_id" style={{ ...INP, cursor: "pointer" }} value={pendingBuilderSchedule.crew_id} onChange={e => handleBuilderDraftChange({ crew_id: e.target.value })}>
-                  {crews.map(crew => <option key={crew.id} value={crew.id}>{crew.name}</option>)}
-                </select>
-              </div>
-              <div className="calendar-side-panel-actions">
-                <Btn v="outline" onClick={onCancelPendingBuilderSchedule}>Cancel</Btn>
-                <Btn v="green" onClick={() => onSavePendingBuilderSchedule(pendingBuilderSchedule)}>Save Builder Schedule</Btn>
               </div>
             </div>
           </Card>
@@ -2484,7 +2424,7 @@ function JobsSection({ jobs, crews = [], loading = false, error = "", onSelectJo
   const getReferenceMeta = (job, currentPhase) => (
     job.schedule_type === "residential"
       ? { label: "PO Number", value: job.work_order_number || "-" }
-      : { label: "Work Order", value: currentPhase?.work_order_number || job.work_order_number || "-" }
+      : { label: currentPhase ? `${currentPhase.phase_label} WO` : "Phase WO", value: currentPhase?.work_order_number || "-" }
   );
   const getAttentionMeta = (job, currentPhase) => {
     const isScheduled = job.schedule_type === "residential" ? !!job.scheduled_date : !!currentPhase?.scheduled_date;
@@ -2850,7 +2790,7 @@ function CustomerQuickViewModal({
 
   useEffect(() => {
     const focusTimer = window.setTimeout(() => {
-      document.querySelector(".customer-quick-view-actions .oak-button--primary")?.focus();
+      document.querySelector<HTMLButtonElement>(".customer-quick-view-actions .oak-button--primary")?.focus();
     }, 0);
 
     const handleKeyDown = event => {
@@ -3363,10 +3303,12 @@ function JobDetailView({ job, crews, onBack, onSaveJob, onOpenPhaseEdit, onOpenP
             <div className="job-detail-subtitle">{job.job_address || "Address not available"}</div>
           </div>
           <div className="job-detail-hero-meta">
-            <div className="job-detail-meta-chip">
-              <span className="job-detail-meta-label">{job.schedule_type === "residential" ? "PO number" : "Work order"}</span>
-              <div className="job-detail-meta-value">{workOrderLabel}</div>
-            </div>
+            {job.schedule_type === "residential" && (
+              <div className="job-detail-meta-chip">
+                <span className="job-detail-meta-label">PO number</span>
+                <div className="job-detail-meta-value">{workOrderLabel}</div>
+              </div>
+            )}
             <div className="job-detail-meta-chip">
               <span className="job-detail-meta-label">Crew</span>
               <div className="job-detail-meta-value">{crew ? `Crew ${getCrewNumber(crew)}` : "-"}</div>
@@ -3514,7 +3456,7 @@ function ResidentialScheduleModal({ draft, crews, onClose, onSave }) {
   );
 }
 
-function BuilderJobModal({ draft, crews, builders, onClose, onSave }) {
+function BuilderJobModal({ draft, builders, onClose, onSave }) {
   const [local, setLocal] = useState(draft);
   return (
     <Modal title="New Builder Slab Job" onClose={onClose}>
@@ -3523,13 +3465,11 @@ function BuilderJobModal({ draft, crews, builders, onClose, onSave }) {
         <div><label style={labelStyle}>Community / subdivision</label><input style={INP} value={local.community} onChange={e => setLocal(prev => ({ ...prev, community: e.target.value }))} /></div>
         <div><label style={labelStyle}>Lot number</label><input style={INP} value={local.lot_number} onChange={e => setLocal(prev => ({ ...prev, lot_number: e.target.value }))} /></div>
         <div><label style={labelStyle}>Job address</label><input style={INP} value={local.job_address} onChange={e => setLocal(prev => ({ ...prev, job_address: e.target.value }))} /></div>
-        <div><label style={labelStyle}>Work order number</label><input style={INP} value={local.work_order_number} onChange={e => setLocal(prev => ({ ...prev, work_order_number: e.target.value }))} /></div>
-        <div><label style={labelStyle}>Default crew</label><select style={{ ...INP, cursor: "pointer" }} value={local.crew_id} onChange={e => setLocal(prev => ({ ...prev, crew_id: e.target.value }))}>{crews.map(crew => <option key={crew.id} value={crew.id}>{crew.name}</option>)}</select></div>
         <div style={{ gridColumn: "1 / -1" }}><label style={labelStyle}>Notes</label><textarea style={{ ...INP, minHeight: 96 }} value={local.notes} onChange={e => setLocal(prev => ({ ...prev, notes: e.target.value }))} /></div>
       </div>
       <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 16 }}>
         <Btn v="outline" onClick={onClose}>Cancel</Btn>
-        <Btn v="green" onClick={() => onSave(local)}>Schedule Job</Btn>
+        <Btn v="green" onClick={() => onSave(local)}>Create Builder Lot</Btn>
       </div>
     </Modal>
   );
@@ -3631,7 +3571,7 @@ function PhaseEditModal({ draft, crews, onClose, onSave, isResidential, validati
         </div>
         <div>
           <label htmlFor="phase-edit-status" style={labelStyle}>Status</label>
-          <select id="phase-edit-status" style={{ ...INP, cursor: "pointer" }} value={local.status} onChange={e => updateLocal({ status: e.target.value })}>{JOB_STATUSES.map(status => <option key={status} value={status}>{status}</option>)}</select>
+          <select id="phase-edit-status" style={{ ...INP, cursor: "pointer" }} value={local.status} onChange={e => updateLocal({ status: e.target.value })}>{JOB_STATUSES.filter(status => status !== "Ready to Schedule").map(status => <option key={status} value={status}>{status}</option>)}</select>
         </div>
         <div>
           <label htmlFor="phase-edit-day_capacity_used" style={labelStyle}>Day capacity used</label>
@@ -3681,7 +3621,7 @@ function BuilderWorkflowScheduleModal({ draft, crews, onClose, onSave, validatio
     requestAnimationFrame(() => document.getElementById(`builder-workflow-phase-${validation.phaseIndex}-${validation.field}`)?.focus());
   }, [validation?.phaseIndex, validation?.field]);
 
-  const updatePhase = (index, patch, options = {}) => {
+  const updatePhase = (index, patch, options: { recalculate?: boolean } = {}) => {
     onValidationReset();
     setLocal(prev => {
       const nextPhases = (prev.phases || []).map((phase, phaseIndex) =>
@@ -3757,17 +3697,6 @@ function BuilderWorkflowScheduleModal({ draft, crews, onClose, onSave, validatio
                   {crews.map(crew => <option key={crew.id} value={crew.id}>{crew.name}</option>)}
                 </select>
               </div>
-              <div>
-                <label htmlFor={`builder-workflow-phase-${index}-status`} style={labelStyle}>Status</label>
-                <select
-                  id={`builder-workflow-phase-${index}-status`}
-                  style={{ ...INP, cursor: "pointer" }}
-                  value={phase.status || "Scheduled"}
-                  onChange={e => updatePhase(index, { status: e.target.value })}
-                >
-                  {JOB_STATUSES.map(status => <option key={status} value={status}>{status}</option>)}
-                </select>
-              </div>
             </div>
             <div style={{ marginTop: 12 }}>
               <label htmlFor={`builder-workflow-phase-${index}-notes`} style={labelStyle}>Notes</label>
@@ -3831,9 +3760,9 @@ function BuilderPhaseDetailsModal({ detail, crews, profileDisplayNames = {}, onC
         <div className="job-detail-notes-copy">{detail.phase.notes || "-"}</div>
       </div>
       <div className="schedule-modal-actions" style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 18, flexWrap: "wrap" }}>
-        {!detail.phase.scheduleEventDatabaseId && <Btn v="green" onClick={onSchedule}>Schedule Phase</Btn>}
-        {!!detail.phase.scheduleEventDatabaseId && <Btn v="outline" onClick={onEdit}>Edit Phase</Btn>}
-        {!!detail.phase.scheduleEventDatabaseId && <Btn v="green" onClick={onReschedule}>Reschedule Phase</Btn>}
+        {!detail.phase.scheduleEventDatabaseId && onSchedule && <Btn v="green" onClick={onSchedule}>Schedule Phase</Btn>}
+        {!!detail.phase.scheduleEventDatabaseId && onEdit && <Btn v="outline" onClick={onEdit}>Edit Phase</Btn>}
+        {!!detail.phase.scheduleEventDatabaseId && onReschedule && <Btn v="green" onClick={onReschedule}>Reschedule Phase</Btn>}
       </div>
     </Modal>
   );
@@ -3842,7 +3771,6 @@ function BuilderPhaseDetailsModal({ detail, crews, profileDisplayNames = {}, onC
 function PushSummaryModal({ preview, onClose, onConfirm, validation = null, onValidationReset = () => {} }) {
   const [rescheduleReason, setRescheduleReason] = useState(preview.reschedule_reason || "");
   const requiresRescheduleReason = !!preview.requiresRescheduleReason;
-  const conflictCount = preview.summary.filter(item => item.conflict).length;
 
   useEffect(() => {
     setRescheduleReason(preview.reschedule_reason || "");
@@ -3861,10 +3789,6 @@ function PushSummaryModal({ preview, onClose, onConfirm, validation = null, onVa
           <div style={{ fontSize: ".72rem", color: B.gray, textTransform: "uppercase", letterSpacing: .5, marginBottom: 4 }}>Phases affected</div>
           <div style={{ fontSize: "1.2rem", fontWeight: 700, color: B.dark }}>{preview.summary.length}</div>
         </Card>
-        <Card className="push-summary-card" style={{ padding: 14, background: conflictCount ? "#FFF6F4" : "#F5FBF6", borderColor: conflictCount ? "#F0C1B8" : "#CFE5D2" }}>
-          <div style={{ fontSize: ".72rem", color: B.gray, textTransform: "uppercase", letterSpacing: .5, marginBottom: 4 }}>Conflicts</div>
-          <div style={{ fontSize: "1.2rem", fontWeight: 700, color: conflictCount ? "#922B21" : B.green }}>{conflictCount}</div>
-        </Card>
         <Card className="push-summary-card" style={{ padding: 14, background: B.white }}>
           <div style={{ fontSize: ".72rem", color: B.gray, textTransform: "uppercase", letterSpacing: .5, marginBottom: 4 }}>Weekend rule</div>
           <div style={{ fontSize: ".88rem", fontWeight: 700, color: B.dark }}>Saturdays and Sundays are skipped</div>
@@ -3879,8 +3803,6 @@ function PushSummaryModal({ preview, onClose, onConfirm, validation = null, onVa
               <th style={thStyle}>Original date</th>
               <th style={thStyle}>New date</th>
               <th style={thStyle}>Assigned crew</th>
-              <th style={thStyle}>Conflict</th>
-              <th style={thStyle}>Suggested action</th>
             </tr>
           </thead>
           <tbody>
@@ -3890,8 +3812,6 @@ function PushSummaryModal({ preview, onClose, onConfirm, validation = null, onVa
                 <td style={tdStyle}>{item.original_date ? fmtDate(item.original_date) : "Not set"}</td>
                 <td style={tdStyle}>{fmtDate(item.new_date)}</td>
                 <td style={tdStyle}>{item.crew_label || "-"}</td>
-                <td style={tdStyle}>{item.conflict ? <span style={{ color: "#922B21", fontWeight: 700 }}>Conflict</span> : <span style={{ color: B.green, fontWeight: 700 }}>Clear</span>}</td>
-                <td style={tdStyle}>{item.conflict ? "Review crew load or override with note." : "Save update."}</td>
               </tr>
             ))}
           </tbody>
@@ -3921,9 +3841,8 @@ function PushSummaryModal({ preview, onClose, onConfirm, validation = null, onVa
   );
 }
 
-function ConflictModal({ state, crews, onClose, onChooseAnotherDate, onApplyReassign, onApplyOverride, onCancelChange }) {
+function ConflictModal({ state, crews, onClose, onChooseAnotherDate, onApplyReassign, onCancelChange }) {
   const [selectedCrewId, setSelectedCrewId] = useState(state.defaultCrewId || crews[0]?.id || "");
-  const [note, setNote] = useState("");
   const sharedCrew = state.conflicts.every(conflict => conflict.candidate.crew_id === state.conflicts[0].candidate.crew_id);
   return (
     <Modal title="Crew Conflict Warning" onClose={onClose} width={920}>
@@ -3960,22 +3879,16 @@ function ConflictModal({ state, crews, onClose, onChooseAnotherDate, onApplyReas
                   {crews.map(crew => <option key={crew.id} value={crew.id}>{crew.name}</option>)}
                 </select>
                 <Btn sm v="outline" disabled={!sharedCrew} onClick={() => onApplyReassign(selectedCrewId)}>Reassign crew</Btn>
-                {!sharedCrew && <span style={{ fontSize: ".72rem", color: B.gray }}>This conflict set spans different phase crews. Use another date or override.</span>}
+                {!sharedCrew && <span style={{ fontSize: ".72rem", color: B.gray }}>This conflict set spans different phase crews. Choose another date.</span>}
               </div>
             </div>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
               <div style={{ fontSize: ".76rem", color: B.gray }}>2. Choose another date</div>
               <Btn sm v="outline" onClick={onChooseAnotherDate}>Return to scheduler</Btn>
             </div>
-            <div>
-              <div style={{ fontSize: ".76rem", color: B.gray, marginBottom: 4 }}>3. Override conflict with required note</div>
-              <textarea style={{ ...INP, minHeight: 80 }} value={note} onChange={e => setNote(e.target.value)} placeholder="Why this conflict is acceptable..." />
-              <div style={{ marginTop: 8 }}>
-                <Btn sm v="danger" disabled={!note.trim()} onClick={() => onApplyOverride(note)}>Override and save</Btn>
-              </div>
-            </div>
+            <div style={{ fontSize: ".76rem", color: B.gray }}>Conflict overrides are paused pending approval of the scheduling rules.</div>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-              <div style={{ fontSize: ".76rem", color: B.gray }}>4. Cancel schedule change</div>
+              <div style={{ fontSize: ".76rem", color: B.gray }}>3. Cancel schedule change</div>
               <Btn sm v="outline" onClick={onCancelChange}>Cancel change</Btn>
             </div>
           </div>
@@ -4090,16 +4003,13 @@ export default function AdminWorkspace({
     refreshScheduleEvents,
     createEvent: createScheduleEvent,
     updateEvent: updateScheduleEvent,
-    deleteEvent: deleteScheduleEvent,
     findJobIdByEstimateId,
   } = useScheduleEvents(canViewCalendar(appRole));
   const [settings, setSettings] = useState(DEFAULT_SETTINGS);
   const [scheduleHistory, setScheduleHistory] = useState([]);
-  const [overrideHistory, setOverrideHistory] = useState([]);
   const [latestRescheduleReasons, setLatestRescheduleReasons] = useState({});
   const [profileDisplayNames, setProfileDisplayNames] = useState({});
   const [residentialDraft, setResidentialDraft] = useState(null);
-  const [builderScheduleDraft, setBuilderScheduleDraft] = useState(null);
   const [builderWorkflowDraft, setBuilderWorkflowDraft] = useState(null);
   const [builderDraft, setBuilderDraft] = useState(null);
   const [builderRecordDraft, setBuilderRecordDraft] = useState(null);
@@ -4119,7 +4029,6 @@ export default function AdminWorkspace({
   const [weekendOverrideState, setWeekendOverrideState] = useState(null);
   const [warningState, setWarningState] = useState(null);
   const [residentialValidation, setResidentialValidation] = useState(null);
-  const [builderScheduleValidation, setBuilderScheduleValidation] = useState(null);
   const [builderWorkflowValidation, setBuilderWorkflowValidation] = useState(null);
   const [phaseDraftValidation, setPhaseDraftValidation] = useState(null);
   const [pushPreviewValidation, setPushPreviewValidation] = useState(null);
@@ -4140,12 +4049,12 @@ export default function AdminWorkspace({
   const canManageCustomers = customersAccessEnabled;
   const findLoadedResidentialScheduleRow = jobDatabaseId => {
     if (!jobDatabaseId) return null;
-    return scheduleRows.find(row => row.job_id === jobDatabaseId && row.builder_step === "residential_job") || null;
+    return scheduleRows.find(row => row.job_id === jobDatabaseId && (!row.builder_step || row.builder_step === "residential_job")) || null;
   };
   const resolveResidentialScheduleRow = (jobDatabaseId, scheduleEventDatabaseId = "") => {
     if (!jobDatabaseId) return null;
     if (scheduleEventDatabaseId) {
-      const matchedById = scheduleRows.find(row => row.id === scheduleEventDatabaseId && row.job_id === jobDatabaseId && row.builder_step === "residential_job");
+      const matchedById = scheduleRows.find(row => row.id === scheduleEventDatabaseId && row.job_id === jobDatabaseId && (!row.builder_step || row.builder_step === "residential_job"));
       if (matchedById) {
         return matchedById;
       }
@@ -4212,7 +4121,6 @@ export default function AdminWorkspace({
     setCustomerLifecycleSaving(false);
     setCustomerLifecycleError("");
     setResidentialDraft(null);
-    setBuilderScheduleDraft(null);
     setBuilderWorkflowDraft(null);
     setPhaseDraft(null);
     setPhaseDetailState(null);
@@ -4221,7 +4129,6 @@ export default function AdminWorkspace({
     setWeekendOverrideState(null);
     setWarningState(null);
     setResidentialValidation(null);
-    setBuilderScheduleValidation(null);
     setBuilderWorkflowValidation(null);
     setPhaseDraftValidation(null);
     setPushPreviewValidation(null);
@@ -4247,7 +4154,6 @@ export default function AdminWorkspace({
       scheduled_date: resolvedScheduleRow.scheduled_date || job.scheduled_date,
       scheduled_time: resolvedScheduleRow.start_time ? resolvedScheduleRow.start_time.slice(0, 5) : (job.scheduled_time || ""),
       crew_id: resolvedScheduleRow.crew_id || job.crew_id,
-      status: databaseStatusToCalendarStatus(resolvedScheduleRow.status),
       notes: resolvedScheduleRow.notes || job.notes,
       last_reschedule_reason: resolvedScheduleRow.last_reschedule_reason || job.last_reschedule_reason || "",
     };
@@ -4283,8 +4189,7 @@ export default function AdminWorkspace({
   );
   const selectedJob = hydrateResidentialJob(jobs.find(job => job.id === selectedJobId) || null);
   const selectedCalendarJob = calendarJobs.find(job => job.id === selectedCalendarJobId) || null;
-  const allEvents = useMemo(() => buildCalendarEvents(jobs), [jobs]);
-  const activeConflicts = useMemo(() => detectCrewConflicts({ candidateEvents: [], jobs, crews }), [jobs, crews]);
+  const activeConflicts = useMemo(() => detectCrewConflicts({ candidateEvents: scheduleEvents, existingEvents: [], crews }), [scheduleEvents, crews]);
   const calendarReadOnly = !canManageCalendar(appRole);
   const canManageSchedule = canManageCalendar(appRole);
   const canResolveProfileDisplayNames = hasFullAccess(appRole) || appRole === "office";
@@ -4458,7 +4363,7 @@ export default function AdminWorkspace({
       showScheduleWarning("Builder Job Unavailable", "Add a builder first before creating a builder job.");
       return;
     }
-    setBuilderDraft({ builder_id: builders[0]?.id || "", community: "", lot_number: "", job_address: "", work_order_number: "", crew_id: crews[0]?.id || "", notes: "" });
+    setBuilderDraft({ builder_id: builders[0]?.id || "", community: "", lot_number: "", job_address: "", notes: "" });
   };
 
   const createBuilderRecord = async draft => {
@@ -4481,94 +4386,26 @@ export default function AdminWorkspace({
     return savedTicket || updated;
   };
 
+  const syncTicketFromDatabase = async estimateDatabaseId => {
+    const refreshedEstimate = await fetchEstimateById(estimateDatabaseId);
+    const refreshedTicket = databaseEstimateToTicket(refreshedEstimate);
+    return onUpdateTicket(refreshedTicket, true);
+  };
+
   const completeSiteVisit = async updatedTicket => {
     if (!canManageSchedule) {
       throw new Error("You do not have permission to complete site visits.");
     }
 
-    if (!updatedTicket?.databaseId) {
-      throw new Error("This estimate is missing its database ID, so the site visit cannot be completed.");
+    const estimateId = updatedTicket.databaseId;
+    const eventId = findActiveSiteVisitScheduleRow(estimateId)?.id || updatedTicket.siteVisitAppointment?.eventId;
+    if (!estimateId || !eventId) {
+      throw new Error("The linked site visit could not be found. Refresh the estimate before completing it.");
     }
 
-    const activeScheduleRow = findActiveSiteVisitScheduleRow(updatedTicket.databaseId);
-    const linkedAppointment = updatedTicket.siteVisitAppointment || null;
-    const eventId = activeScheduleRow?.id || linkedAppointment?.eventId || "";
-    const previousEventStatus = activeScheduleRow?.status || linkedAppointment?.status || "";
-    const hasActiveLinkedEvent = eventId
-      && ACTIVE_SITE_VISIT_DATABASE_STATUSES.includes(previousEventStatus);
-
-    if (!hasActiveLinkedEvent) {
-      return updateTicket(updatedTicket);
-    }
-
-    await updateScheduleEvent(eventId, { status: "completed" });
-
-    try {
-      return await updateTicket(updatedTicket);
-    } catch (estimateUpdateError) {
-      try {
-        await updateScheduleEvent(eventId, { status: previousEventStatus });
-      } catch (rollbackError) {
-        console.error("Unable to restore site visit calendar status after estimate completion failed:", rollbackError);
-        const estimateMessage = estimateUpdateError instanceof Error
-          ? estimateUpdateError.message
-          : "The estimate workflow update failed.";
-        const rollbackMessage = rollbackError instanceof Error
-          ? rollbackError.message
-          : "The calendar event rollback also failed.";
-        throw new Error(`${estimateMessage} The site visit event was marked completed, but its previous status could not be restored: ${rollbackMessage}`);
-      }
-
-      throw estimateUpdateError;
-    }
-  };
-
-  const syncTicketFromDatabase = async estimateDatabaseId => {
-    if (!estimateDatabaseId) {
-      return null;
-    }
-
-    const refreshedEstimate = await fetchEstimateById(estimateDatabaseId);
-    const refreshedTicket = databaseEstimateToTicket(refreshedEstimate);
-    return updateTicket(refreshedTicket);
-  };
-
-  const buildWorkflowTicketUpdate = (
-    ticket,
-    status,
-    note,
-    overrides: { workflowStatus?: string; customerStatus?: string | null } = {}
-  ) => {
-    const resolvedCustomerStatus = Object.prototype.hasOwnProperty.call(overrides, "customerStatus")
-      ? overrides.customerStatus
-      : (ticket.customerStatus ?? null);
-
-    return {
-      ...ticket,
-      status,
-      workflowStatus: overrides.workflowStatus || mapTicketStatusToWorkflowStatus(status, ticket.workflowStatus || "new_request"),
-      customerStatus: resolvedCustomerStatus,
-      history: appendWorkflowHistoryEntry(ticket, status, note),
-    };
-  };
-
-  const applyTicketStatus = async (ticket, status, note) => {
-    if (status === "Estimate Accepted") {
-      return;
-    }
-
-    const updated = buildWorkflowTicketUpdate(
-      ticket,
-      status,
-      note
-    );
-    try {
-      await onUpdateTicket(updated);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "Unable to update estimate status.";
-      console.error("Unable to update estimate status:", error);
-      window.alert(message);
-    }
+    await completeScheduleSiteVisit(estimateId, eventId);
+    await refreshScheduleEvents();
+    return syncTicketFromDatabase(estimateId);
   };
 
   const showScheduleWriteError = (actionLabel, error) => {
@@ -4663,7 +4500,7 @@ export default function AdminWorkspace({
           work_order_number: existingPhase?.work_order_number || "",
           day_capacity_used: existingPhase?.day_capacity_used || (workflowPhase.counts_toward_crew ? 1 : 0),
           estimated_duration: existingPhase?.estimated_duration || 1,
-          status: existingPhase?.status || draft.status || "Scheduled",
+          status: "Scheduled",
           notes: existingPhase?.notes || (index === 0 ? draft.notes || "" : ""),
           last_reschedule_reason: existingPhase?.last_reschedule_reason || "",
           last_rescheduled_at: existingPhase?.last_rescheduled_at || "",
@@ -4678,10 +4515,14 @@ export default function AdminWorkspace({
 
   const openResidentialSchedule = ticket => {
     if (!canManageSchedule) return;
-    setBuilderScheduleDraft(null);
-    setBuilderScheduleValidation(null);
     setResidentialValidation(null);
+    const linkedJob = jobs.find(job => job.estimate_database_id === ticket.databaseId);
+    if (linkedJob?.scheduleEventDatabaseId) {
+      openResidentialRescheduleFromJob(linkedJob);
+      return;
+    }
     setResidentialDraft({
+      job_database_id: linkedJob?.databaseId,
       return_section: "tickets",
       customer_name: ticket.name,
       estimateTicketId: ticket.id,
@@ -4690,10 +4531,10 @@ export default function AdminWorkspace({
       job_address: [ticket.addr, ticket.city].filter(Boolean).join(", "),
       scheduled_date: firstWorkingDate(plusDays(todayIso(), 1)),
       scheduled_time: "07:00",
-      estimated_duration: suggestResidentialDuration(ticket),
-      day_capacity_used: Math.min(1, suggestResidentialDuration(ticket)),
+      estimated_duration: 1,
+      day_capacity_used: 1,
       crew_id: crews[0]?.id || "",
-      work_order_number: "",
+      work_order_number: linkedJob?.work_order_number || "",
       status: "Scheduled",
       notes: ticket.notes || "",
     });
@@ -4705,8 +4546,6 @@ export default function AdminWorkspace({
 
   const openResidentialRescheduleFromCalendarJob = job => {
     if (!canManageSchedule) return;
-    setBuilderScheduleDraft(null);
-    setBuilderScheduleValidation(null);
     setResidentialValidation(null);
     setResidentialDraft({
       job_id: job.id,
@@ -4736,8 +4575,6 @@ export default function AdminWorkspace({
 
   const openResidentialRescheduleFromJob = job => {
     if (!canManageSchedule) return;
-    setBuilderScheduleDraft(null);
-    setBuilderScheduleValidation(null);
     setResidentialValidation(null);
     const jobDatabaseId = job.databaseId || "";
     const resolvedScheduleRow = resolveResidentialScheduleRow(jobDatabaseId, job.scheduleEventDatabaseId || "");
@@ -4758,7 +4595,7 @@ export default function AdminWorkspace({
       day_capacity_used: job.day_capacity_used || 1,
       crew_id: resolvedScheduleRow?.crew_id || job.crew_id || crews[0]?.id || "",
       work_order_number: job.work_order_number || "",
-      status: resolvedScheduleRow ? databaseStatusToCalendarStatus(resolvedScheduleRow.status) : (job.status || "Ready to Schedule"),
+      status: resolvedScheduleRow ? databaseStatusToCalendarStatus(resolvedScheduleRow.status) : "Scheduled",
       notes: resolvedScheduleRow?.notes || job.notes || "",
       last_reschedule_reason: resolvedScheduleRow?.last_reschedule_reason || job.last_reschedule_reason || "",
       charge_weekend_fee: !!job.charge_weekend_fee,
@@ -4840,6 +4677,8 @@ export default function AdminWorkspace({
       throw new Error("Saturday scheduling requires an override, and weekend overrides are currently disabled.");
     }
 
+    if (scheduleError || scheduleLoading) throw new Error("Calendar data is unavailable. Refresh before scheduling.");
+
     const candidateEvents = [buildSiteVisitConflictCandidate(draft)];
     const existingActiveSiteVisitRow = findActiveSiteVisitScheduleRow(draft.estimateDatabaseId);
     const existingCalendarEvents = existingActiveSiteVisitRow
@@ -4860,80 +4699,32 @@ export default function AdminWorkspace({
       );
     }
 
-    const scheduleNote = `Site visit scheduled for ${draft.scheduled_date}${draft.scheduled_time ? ` at ${normalizeTimeInputValue(draft.scheduled_time)}` : ""}.`;
-    const appendScheduledHistory = currentTicket => ({
-      ...currentTicket,
-      status: "Site Visit Scheduled",
-      workflowStatus: "site_visit_scheduled",
-      followUpNeeded: false,
-      history: appendWorkflowHistoryEntry(currentTicket, "Site Visit Scheduled", scheduleNote),
-    });
-    const mergeScheduledHistory = savedTicket => ({
-      ...savedTicket,
-      history: appendWorkflowHistoryEntry(savedTicket, "Site Visit Scheduled", scheduleNote),
-    });
-
-    if (existingActiveSiteVisitRow) {
-      const refreshedTicket = await syncTicketFromDatabase(draft.estimateDatabaseId);
-
-      if (refreshedTicket?.status === "Site Visit Scheduled" && refreshedTicket.siteVisitAppointment) {
-        await refreshScheduleEvents();
-        return refreshedTicket;
+    if (!existingActiveSiteVisitRow) {
+      try {
+        await createScheduleEvent({
+          estimate_id: draft.estimateDatabaseId,
+          crew_id: draft.crew_id,
+          scheduled_date: draft.scheduled_date,
+          start_time: normalizeTimeInputValue(draft.scheduled_time) || null,
+          end_time: addHoursToTime(draft.scheduled_time, durationHours) || null,
+          builder_step: "site_visit",
+          status: "scheduled",
+          notes: draft.notes?.trim() || null,
+        });
+      } catch (error) {
+        if (!isSiteVisitScheduleUniqueViolation(error)) throw error;
       }
-
-      const normalizedTicket = appendScheduledHistory(refreshedTicket || ticket);
-      const savedTicket = await updateTicket(normalizedTicket);
-      await refreshScheduleEvents();
-      return mergeScheduledHistory(savedTicket || normalizedTicket);
     }
 
-    const endTime = addHoursToTime(draft.scheduled_time, durationHours) || null;
-    let createdScheduleRow = null;
-
-    try {
-      createdScheduleRow = await createScheduleEvent({
-        estimate_id: draft.estimateDatabaseId,
-        crew_id: draft.crew_id || null,
-        scheduled_date: draft.scheduled_date,
-        start_time: normalizeTimeInputValue(draft.scheduled_time) || null,
-        end_time: endTime,
-        builder_step: "site_visit",
-        status: "scheduled",
-        notes: draft.notes?.trim() || null,
-      });
-
-      const savedTicket = await updateTicket(appendScheduledHistory(ticket));
-      await refreshScheduleEvents();
-      return mergeScheduledHistory(savedTicket || appendScheduledHistory(ticket));
-    } catch (error) {
-      if (isSiteVisitScheduleUniqueViolation(error)) {
-        await refreshScheduleEvents();
-        const refreshedTicket = await syncTicketFromDatabase(draft.estimateDatabaseId);
-
-        if (refreshedTicket?.status === "Site Visit Scheduled" && refreshedTicket.siteVisitAppointment) {
-          return refreshedTicket;
-        }
-
-        if (refreshedTicket) {
-          const savedTicket = await updateTicket(appendScheduledHistory(refreshedTicket));
-          return savedTicket;
-        }
-      }
-
-      if (createdScheduleRow?.id) {
-        try {
-          await deleteScheduleEvent(createdScheduleRow.id);
-          await refreshScheduleEvents();
-        } catch (cleanupError) {
-          console.error("Unable to roll back site visit calendar event after estimate status update failure:", cleanupError);
-        }
-      }
-
-      throw error;
+    const savedTicket = await syncTicketFromDatabase(draft.estimateDatabaseId);
+    await refreshScheduleEvents();
+    if (!savedTicket.siteVisitAppointment) {
+      throw new Error("The site visit is no longer scheduled. Refresh the estimate before trying again.");
     }
+    return savedTicket;
   };
 
-  const saveResidentialSchedule = async (draft, conflictOverrideReason = "") => {
+  const saveResidentialSchedule = async (draft) => {
     if (!canManageSchedule) return;
     if (!draft.scheduled_date) {
       setResidentialValidation({ field: "scheduled_date", message: "Choose a scheduled date before saving this job." });
@@ -4944,9 +4735,11 @@ export default function AdminWorkspace({
       setResidentialValidation({ field: "reschedule_reason", message: reasonLengthError });
       return;
     }
+    if (scheduleError || scheduleLoading) {
+      setResidentialValidation({ field: null, message: "Calendar data is unavailable. Refresh before scheduling." });
+      return;
+    }
     setResidentialValidation(null);
-    let resolvedJobId = draft.job_database_id || "";
-    let resolvedScheduleEventDatabaseId = getResidentialScheduleEventId(resolvedJobId, draft.scheduleEventDatabaseId || "");
     if (isSunday(draft.scheduled_date)) {
       blockSundaySchedule("Jobs");
       return;
@@ -4961,101 +4754,14 @@ export default function AdminWorkspace({
         message: `Residential work for ${draft.customer_name} is being scheduled on Saturday, ${fmtDate(draft.scheduled_date)}.`,
         onConfirm: override => {
           setWeekendOverrideState(null);
-          void saveResidentialSchedule({ ...draft, crew_id: override.crew_id, charge_weekend_fee: override.charge_weekend_fee, weekend_override: true }, conflictOverrideReason);
+          void saveResidentialSchedule({ ...draft, crew_id: override.crew_id, charge_weekend_fee: override.charge_weekend_fee, weekend_override: true });
         },
         onCancel: () => setWeekendOverrideState(null),
       });
       return;
     }
-    const calendarUpdated = {
-      ...draft,
-      job_type: draft.job_type,
-      customer_name: draft.customer_name,
-      job_address: draft.job_address,
-      scheduled_date: draft.scheduled_date,
-      scheduled_time: draft.scheduled_time,
-      estimated_duration: Number(draft.estimated_duration || 1),
-      day_capacity_used: Number(draft.day_capacity_used || 1),
-      crew_id: draft.crew_id,
-      work_order_number: draft.work_order_number,
-      status: draft.status,
-      notes: draft.notes,
-    };
-    const candidateEvents = buildResidentialEvents(calendarUpdated);
-    const existingCalendarEvents = resolvedScheduleEventDatabaseId
-      ? scheduleEvents.filter(event => event.databaseId !== resolvedScheduleEventDatabaseId)
-      : scheduleEvents;
-    const conflicts = detectCrewConflicts({
-      candidateEvents,
-      existingEvents: existingCalendarEvents,
-      crews,
-    });
-    if (conflicts.length && !conflictOverrideReason) {
-      setConflictState({
-        conflicts,
-        defaultCrewId: draft.crew_id,
-        reopen: () => setResidentialDraft(draft),
-        onReassign: newCrewId => void saveResidentialSchedule({ ...draft, crew_id: newCrewId }, ""),
-        onOverride: note => void saveResidentialSchedule({ ...draft }, note),
-        onCancel: () => setResidentialDraft(null),
-      });
-      setResidentialDraft(null);
-      return;
-    }
-
-    if (resolvedScheduleEventDatabaseId) {
-      const existingScheduleRow = resolveResidentialScheduleRow(resolvedJobId, resolvedScheduleEventDatabaseId);
-      const requiresRescheduleReason = existingScheduleRow && scheduleTimingChanged(
-        existingScheduleRow.scheduled_date,
-        existingScheduleRow.start_time,
-        existingScheduleRow.end_time,
-        draft.scheduled_date,
-        draft.scheduled_time,
-        existingScheduleRow.end_time
-      );
-      const rescheduleReason = String(draft.reschedule_reason || "").trim();
-      if (requiresRescheduleReason && !rescheduleReason) {
-        setResidentialValidation({ field: "reschedule_reason", message: "A reschedule reason is required when changing the scheduled date or time." });
-        return;
-      }
-
-      try {
-        const updatedScheduleRow = await updateScheduleEvent(resolvedScheduleEventDatabaseId, {
-          crew_id: draft.crew_id || null,
-          scheduled_date: draft.scheduled_date,
-          start_time: draft.scheduled_time || null,
-          status: calendarStatusToDatabaseStatus(draft.status),
-          notes: draft.notes || null,
-          reschedule_reason: requiresRescheduleReason ? rescheduleReason || null : null,
-        });
-        rememberLatestRescheduleReason(updatedScheduleRow.id, updatedScheduleRow.last_reschedule_reason || rescheduleReason);
-        setScheduleHistory(prev => [{ id: `sch-${Date.now()}`, type: "residential-reschedule", jobId: draft.job_database_id || draft.job_id, note: `Rescheduled ${draft.customer_name} for ${draft.scheduled_date}` }, ...prev]);
-        if (conflictOverrideReason) {
-          setOverrideHistory(prev => [{ id: `ovr-${Date.now()}`, jobId: draft.job_database_id || draft.job_id, note: conflictOverrideReason, createdAt: new Date().toISOString() }, ...prev]);
-        }
-        void refreshJobs();
-        setResidentialDraft(null);
-        if (draft.from_phase_edit) {
-          setPhaseDraft(null);
-        }
-        setResidentialValidation(null);
-        setSelectedCalendarJobId(null);
-        setSection(draft.return_section || "calendar");
-        return;
-      } catch (error) {
-        setResidentialValidation({ field: null, message: buildScheduleErrorMessage("update the calendar event", error) });
-        return;
-      }
-    }
-
-    if (!draft.estimateDatabaseId) {
-      setResidentialValidation({ field: null, message: "This estimate is not linked to a database job yet, so the calendar event cannot be saved." });
-      return;
-    }
-
-    let jobId = resolvedJobId || null;
-
-    if (!jobId) {
+    let jobId = draft.job_database_id || "";
+    if (!jobId && draft.estimateDatabaseId) {
       try {
         jobId = await findJobIdByEstimateId(draft.estimateDatabaseId);
       } catch (error) {
@@ -5063,84 +4769,81 @@ export default function AdminWorkspace({
         return;
       }
     }
-
     if (!jobId) {
-      setResidentialValidation({ field: null, message: "No database job was found for this accepted estimate. Confirm the accepted-estimate job trigger has run before scheduling." });
+      setResidentialValidation({ field: null, message: "This estimate has no linked job. Confirm it was accepted through the final estimate before scheduling." });
       return;
     }
 
-    resolvedScheduleEventDatabaseId = getResidentialScheduleEventId(jobId, resolvedScheduleEventDatabaseId);
-    if (resolvedScheduleEventDatabaseId) {
-      const existingScheduleRow = resolveResidentialScheduleRow(jobId, resolvedScheduleEventDatabaseId);
-      const requiresRescheduleReason = existingScheduleRow && scheduleTimingChanged(
-        existingScheduleRow.scheduled_date,
-        existingScheduleRow.start_time,
-        existingScheduleRow.end_time,
-        draft.scheduled_date,
-        draft.scheduled_time,
-        existingScheduleRow.end_time
-      );
-      const rescheduleReason = String(draft.reschedule_reason || "").trim();
-      if (requiresRescheduleReason && !rescheduleReason) {
-        setResidentialValidation({ field: "reschedule_reason", message: "A reschedule reason is required when changing the scheduled date or time." });
-        return;
-      }
-
-      try {
-        const updatedScheduleRow = await updateScheduleEvent(resolvedScheduleEventDatabaseId, {
-          crew_id: draft.crew_id || null,
-          scheduled_date: draft.scheduled_date,
-          start_time: draft.scheduled_time || null,
-          status: calendarStatusToDatabaseStatus(draft.status),
-          notes: draft.notes || null,
-          reschedule_reason: requiresRescheduleReason ? rescheduleReason || null : null,
-        });
-        rememberLatestRescheduleReason(updatedScheduleRow.id, updatedScheduleRow.last_reschedule_reason || rescheduleReason);
-        setScheduleHistory(prev => [{ id: `sch-${Date.now()}`, type: "residential-reschedule", jobId, note: `Rescheduled ${draft.customer_name} for ${draft.scheduled_date}` }, ...prev]);
-        if (conflictOverrideReason) {
-          setOverrideHistory(prev => [{ id: `ovr-${Date.now()}`, jobId, note: conflictOverrideReason, createdAt: new Date().toISOString() }, ...prev]);
-        }
-        void refreshJobs();
-        setResidentialDraft(null);
-        if (draft.from_phase_edit) {
-          setPhaseDraft(null);
-        }
-        setResidentialValidation(null);
-        setSelectedCalendarJobId(null);
-        setSection(draft.return_section || "calendar");
-        return;
-      } catch (error) {
-        setResidentialValidation({ field: null, message: buildScheduleErrorMessage("update the calendar event", error) });
-        return;
-      }
+    const eventId = getResidentialScheduleEventId(jobId, draft.scheduleEventDatabaseId || "");
+    const existingEvent = resolveResidentialScheduleRow(jobId, eventId);
+    const requiresReason = existingEvent && scheduleTimingChanged(
+      existingEvent.scheduled_date, existingEvent.start_time, existingEvent.end_time,
+      draft.scheduled_date, draft.scheduled_time, existingEvent.end_time
+    );
+    const reason = String(draft.reschedule_reason || "").trim();
+    if (requiresReason && !reason) {
+      setResidentialValidation({ field: "reschedule_reason", message: "A reschedule reason is required when changing the scheduled date or time." });
+      return;
     }
 
-    try {
-      await createScheduleEvent({
-        job_id: jobId,
-        crew_id: draft.crew_id || null,
-        scheduled_date: draft.scheduled_date,
-        start_time: draft.scheduled_time || null,
-        builder_step: "residential_job",
-        status: calendarStatusToDatabaseStatus(draft.status),
-        notes: draft.notes || null,
+    const calendarUpdated = { ...draft, estimated_duration: 1, day_capacity_used: 1 };
+    const candidateEvents = buildResidentialEvents(calendarUpdated);
+    const existingCalendarEvents = scheduleEvents.filter(event => event.databaseId !== eventId);
+    const conflicts = detectCrewConflicts({
+      candidateEvents,
+      existingEvents: existingCalendarEvents,
+      crews,
+    });
+    if (conflicts.length) {
+      setConflictState({
+        conflicts,
+        defaultCrewId: draft.crew_id,
+        reopen: () => setResidentialDraft(draft),
+        onReassign: newCrewId => {
+          const reassigned = { ...draft, crew_id: newCrewId };
+          setResidentialDraft(reassigned);
+          void saveResidentialSchedule(reassigned);
+        },
+        onCancel: () => setResidentialDraft(null),
       });
-      const source = tickets.find(ticket => ticket.id === draft.estimateTicketId);
-      if (source) {
-        void applyTicketStatus({ ...source }, "Won", `Converted to scheduled residential job${draft.work_order_number ? ` (${draft.work_order_number})` : ""}.`);
+      return;
+    }
+
+    const payload = {
+      crew_id: draft.crew_id || null,
+      scheduled_date: draft.scheduled_date,
+      start_time: draft.scheduled_time || null,
+      status: calendarStatusToDatabaseStatus(draft.status),
+      notes: draft.notes || null,
+    };
+
+    try {
+      if (eventId) {
+        const updated = await updateScheduleEvent(eventId, {
+          ...payload,
+          reschedule_reason: requiresReason ? reason : null,
+        });
+        rememberLatestRescheduleReason(updated.id, updated.last_reschedule_reason || reason);
+      } else {
+        await createScheduleEvent({ ...payload, job_id: jobId, builder_step: "residential_job" });
+        if (draft.estimateDatabaseId) {
+          void syncTicketFromDatabase(draft.estimateDatabaseId).catch(error =>
+            showScheduleWriteError("refresh the estimate after scheduling", error)
+          );
+        }
       }
-      setScheduleHistory(prev => [{ id: `sch-${Date.now()}`, type: "residential", jobId, note: `Scheduled ${draft.customer_name} for ${draft.scheduled_date}` }, ...prev]);
-      if (conflictOverrideReason) {
-        setOverrideHistory(prev => [{ id: `ovr-${Date.now()}`, jobId, note: conflictOverrideReason, createdAt: new Date().toISOString() }, ...prev]);
-      }
+
+      setScheduleHistory(prev => [{
+        id: `sch-${Date.now()}`, type: eventId ? "residential-reschedule" : "residential", jobId,
+        note: `${eventId ? "Updated" : "Scheduled"} ${draft.customer_name} for ${draft.scheduled_date}`,
+      }, ...prev]);
       void refreshJobs();
       setResidentialDraft(null);
-      if (draft.from_phase_edit) {
-        setPhaseDraft(null);
-      }
+      if (draft.from_phase_edit) setPhaseDraft(null);
       setResidentialValidation(null);
+      setSelectedCalendarJobId(null);
       setSelectedJobId(null);
-      setSection(draft.return_section || "tickets");
+      setSection(draft.return_section || (eventId ? "calendar" : "tickets"));
     } catch (error) {
       if (isResidentialScheduleUniqueViolation(error)) {
         setResidentialValidation({ field: null, message: "This residential job already has a scheduled event. Reopen it and use Reschedule instead." });
@@ -5148,11 +4851,12 @@ export default function AdminWorkspace({
         void refreshJobs();
         return;
       }
-      setResidentialValidation({ field: null, message: buildScheduleErrorMessage("create the calendar event", error) });
+      setResidentialValidation({ field: null, message: buildScheduleErrorMessage(eventId ? "update the calendar event" : "create the calendar event", error) });
     }
   };
 
   const createBuilderJob = async draft => {
+    if (!canManageSchedule) return;
     const builder = builders.find(item => item.id === draft.builder_id);
 
     if (!builder?.databaseId) {
@@ -5166,7 +4870,6 @@ export default function AdminWorkspace({
           id: builder.id,
           databaseId: builder.databaseId,
           name: builder.name,
-          phone: builder.phone,
           color: builder.color,
         },
         community: draft.community,
@@ -5185,21 +4888,6 @@ export default function AdminWorkspace({
     }
   };
 
-  const saveBuilderSchedule = draft => {
-    if (!canManageSchedule) return;
-    if (!draft.scheduled_date) {
-      setBuilderScheduleValidation({ field: "scheduled_date", message: "Choose a start date before saving this builder schedule." });
-      return;
-    }
-    setBuilderScheduleValidation(null);
-    const databaseBackedBuilderJob = findCalendarJob(draft.job_id);
-    if (!databaseBackedBuilderJob) {
-      setBuilderScheduleValidation({ field: null, message: "This builder workflow does not have a matching database job record yet, so it cannot be written to Supabase schedule_events in this phase." });
-      return;
-    }
-    setBuilderScheduleValidation({ field: null, message: "Builder scheduling from the Jobs flow is not enabled in this phase unless the workflow is already backed by schedule_events." });
-  };
-
   const openPhaseEdit = (jobId, phaseId) => {
     if (!canManageSchedule) return;
     const calendarJob = findCalendarJob(jobId);
@@ -5214,6 +4902,7 @@ export default function AdminWorkspace({
       setPhaseDraftValidation(null);
       setPhaseDraft({
         ...phase,
+        status: phase.status === "Ready to Schedule" ? "Scheduled" : phase.status,
         scheduleEventDatabaseId: getScheduleEventDatabaseId(phase),
         job_id: calendarJob.id,
         job_database_id: calendarJob.job_database_id,
@@ -5234,6 +4923,7 @@ export default function AdminWorkspace({
     setPhaseDraftValidation(null);
     setPhaseDraft({
       ...phase,
+      status: phase.status === "Ready to Schedule" ? "Scheduled" : phase.status,
       scheduleEventDatabaseId: getScheduleEventDatabaseId(phase),
       job_id: job.id,
       job_database_id: job.databaseId || job.id,
@@ -5268,13 +4958,17 @@ export default function AdminWorkspace({
     });
   };
 
-  const saveResidentialReschedule = (draft, overrideReason = "") => {
+  const saveResidentialReschedule = (draft) => {
     if (!canManageSchedule) return;
-    void saveResidentialSchedule({ ...draft, return_section: draft.return_section || "jobs", from_phase_edit: true }, overrideReason);
+    void saveResidentialSchedule({ ...draft, return_section: draft.return_section || "jobs", from_phase_edit: true });
   };
 
-  const saveInitialBuilderWorkflow = async (draft, overrideReason = "") => {
+  const saveInitialBuilderWorkflow = async (draft) => {
     if (!canManageSchedule) return;
+    if (scheduleError || scheduleLoading) {
+      setBuilderWorkflowValidation({ field: null, message: "Calendar data is unavailable. Refresh before scheduling." });
+      return;
+    }
     setBuilderWorkflowValidation(null);
 
     for (let idx = 0; idx < (draft.phases || []).length; idx += 1) {
@@ -5311,9 +5005,12 @@ export default function AdminWorkspace({
           setWeekendOverrideState(null);
           void saveInitialBuilderWorkflow({
             ...draft,
+            phases: draft.phases.map(phase =>
+              phase.id === saturdayPhase.id ? { ...phase, crew_id: override.crew_id } : phase
+            ),
             weekend_override: true,
             charge_weekend_fee: override.charge_weekend_fee,
-          }, overrideReason);
+          });
         },
         onCancel: () => setWeekendOverrideState(null),
       });
@@ -5326,7 +5023,7 @@ export default function AdminWorkspace({
       return;
     }
 
-    const jobDatabaseId = draft.job_database_id || sourceJob.job_database_id || sourceJob.databaseId || sourceJob.id;
+    const jobDatabaseId = draft.job_database_id || ("job_database_id" in sourceJob && sourceJob.job_database_id) || sourceJob.databaseId || sourceJob.id;
     const updatedJob = {
       ...sourceJob,
       job_database_id: jobDatabaseId,
@@ -5342,84 +5039,53 @@ export default function AdminWorkspace({
       existingEvents: scheduleEvents.filter(event => !ignoreEventIds.includes(event.databaseId)),
       crews,
     });
-    if (conflicts.length && !overrideReason) {
+    if (conflicts.length) {
       setConflictState({
         conflicts,
         defaultCrewId: draft.phases.find(phase => phase.crew_id)?.crew_id || crews[0]?.id || "",
         reopen: () => setBuilderWorkflowDraft(draft),
-        onReassign: newCrewId => void saveInitialBuilderWorkflow({
-          ...draft,
-          phases: draft.phases.map(phase => phase.counts_toward_crew ? { ...phase, crew_id: newCrewId } : phase),
-        }, ""),
-        onOverride: note => void saveInitialBuilderWorkflow(draft, note),
+        onReassign: newCrewId => {
+          const reassigned = {
+            ...draft,
+            phases: draft.phases.map(phase => phase.counts_toward_crew ? { ...phase, crew_id: newCrewId } : phase),
+          };
+          setBuilderWorkflowDraft(reassigned);
+          void saveInitialBuilderWorkflow(reassigned);
+        },
         onCancel: () => setBuilderWorkflowDraft(null),
       });
-      setBuilderWorkflowDraft(null);
       return;
     }
 
-    const workingDraft = {
-      ...draft,
-      phases: draft.phases.map(phase => ({ ...phase })),
-    };
-    let savedCount = 0;
-
     try {
-      for (const phase of workingDraft.phases) {
-        const scheduleEventDatabaseId = phase.scheduleEventDatabaseId || resolveLoadedBuilderPhaseScheduleEventId(workingDraft.job_id, jobDatabaseId, phase.phase_key);
-        const scheduleWritePayload = {
-          job_id: jobDatabaseId,
-          crew_id: phase.crew_id || null,
-          scheduled_date: phase.scheduled_date,
-          start_time: phase.scheduled_time || null,
-          builder_step: toDatabaseBuilderStep(phase.phase_key),
-          status: calendarStatusToDatabaseStatus(phase.status),
-          notes: phase.notes || null,
-        };
-
-        const savedScheduleRow = scheduleEventDatabaseId
-          ? await updateScheduleEvent(scheduleEventDatabaseId, scheduleWritePayload)
-          : await createScheduleEvent(scheduleWritePayload);
-
-        savedCount += 1;
-        phase.scheduleEventDatabaseId = savedScheduleRow.id;
-        phase.databaseId = savedScheduleRow.id;
-        phase.work_order_number = savedScheduleRow.work_order_number || phase.work_order_number || "";
-        phase.last_reschedule_reason = savedScheduleRow.last_reschedule_reason || phase.last_reschedule_reason || "";
-        phase.last_rescheduled_at = savedScheduleRow.last_rescheduled_at || phase.last_rescheduled_at || "";
-        phase.last_rescheduled_by = savedScheduleRow.last_rescheduled_by || phase.last_rescheduled_by || "";
-        setBuilderWorkflowDraft({
-          ...workingDraft,
-          phases: workingDraft.phases.map(item => ({ ...item })),
-        });
-      }
-
-      setScheduleHistory(prev => [{ id: `sch-${Date.now()}`, type: "builder-workflow", jobId: jobDatabaseId, note: `Scheduled builder slab workflow starting ${workingDraft.phases[0]?.scheduled_date || ""}` }, ...prev]);
-      if (overrideReason) {
-        setOverrideHistory(prev => [{ id: `ovr-${Date.now()}`, jobId: jobDatabaseId, note: overrideReason, createdAt: new Date().toISOString() }, ...prev]);
-      }
+      await saveBuilderScheduleBatch(jobDatabaseId, draft.phases.map(phase => ({
+        crew_id: phase.crew_id || null,
+        scheduled_date: phase.scheduled_date,
+        start_time: phase.scheduled_time || null,
+        builder_step: toDatabaseBuilderStep(phase.phase_key),
+        notes: phase.notes || null,
+      })), true);
+      setScheduleHistory(prev => [{ id: `sch-${Date.now()}`, type: "builder-workflow", jobId: jobDatabaseId, note: `Scheduled builder slab workflow starting ${draft.phases[0]?.scheduled_date || ""}` }, ...prev]);
       setBuilderWorkflowValidation(null);
       setBuilderWorkflowDraft(null);
       void refreshScheduleEvents();
       void refreshJobs();
     } catch (error) {
-      if (savedCount > 0) {
-        setBuilderWorkflowDraft({
-          ...workingDraft,
-          phases: workingDraft.phases.map(item => ({ ...item })),
-        });
-        void refreshScheduleEvents();
-        void refreshJobs();
-      }
-      setBuilderWorkflowValidation({ field: null, message: buildScheduleErrorMessage(savedCount > 0 ? "finish saving the builder workflow" : "save the builder workflow", error) });
+      setBuilderWorkflowValidation({ field: null, message: buildScheduleErrorMessage("save the builder workflow", error) });
+      void refreshScheduleEvents();
+      void refreshJobs();
     }
   };
 
-  const saveBuilderPhase = async (draft, overrideReason = "") => {
+  const saveBuilderPhase = async (draft) => {
     if (!canManageSchedule) return;
     const reasonLengthError = validateRescheduleReasonLength(draft.reschedule_reason);
     if (reasonLengthError) {
       setPhaseDraftValidation({ field: "reschedule_reason", message: reasonLengthError });
+      return;
+    }
+    if (scheduleError || scheduleLoading) {
+      setPhaseDraftValidation({ field: null, message: "Calendar data is unavailable. Refresh before scheduling." });
       return;
     }
     setPhaseDraftValidation(null);
@@ -5429,7 +5095,7 @@ export default function AdminWorkspace({
       return;
     }
 
-    const jobDatabaseId = sourceJob.job_database_id || sourceJob.databaseId || draft.job_database_id || draft.job_id;
+    const jobDatabaseId = ("job_database_id" in sourceJob && sourceJob.job_database_id) || sourceJob.databaseId || draft.job_database_id || draft.job_id;
     const normalizedDraft = {
       ...draft,
       phase_key: toUiBuilderPhaseKey(draft.phase_key) || draft.phase_key,
@@ -5478,7 +5144,7 @@ export default function AdminWorkspace({
         message: `${normalizedDraft.phase_label} is being scheduled on Saturday, ${fmtDate(normalizedDraft.scheduled_date)}.`,
         onConfirm: override => {
           setWeekendOverrideState(null);
-          void saveBuilderPhase({ ...normalizedDraft, crew_id: override.crew_id, charge_weekend_fee: override.charge_weekend_fee, weekend_override: true }, overrideReason);
+          void saveBuilderPhase({ ...normalizedDraft, crew_id: override.crew_id, charge_weekend_fee: override.charge_weekend_fee, weekend_override: true });
         },
         onCancel: () => setWeekendOverrideState(null),
       });
@@ -5486,84 +5152,67 @@ export default function AdminWorkspace({
     }
 
     const existingPhase = sortedPhases[phaseIndex];
-    const hasLaterPhases = sortedPhases.slice(phaseIndex + 1).length > 0;
-    const willPushForward = existingPhase.scheduled_date && normalizedDraft.scheduled_date && normalizedDraft.scheduled_date > existingPhase.scheduled_date && hasLaterPhases;
+    const canPushPhase = phase => phase.scheduleEventDatabaseId
+      && BUILDER_SLAB_WORKFLOW.some(standard => standard.uiKey === phase.phase_key)
+      && !["Completed", "Cancelled"].includes(phase.status);
+    const laterPhases = sortedPhases.slice(phaseIndex + 1).filter(canPushPhase);
+    const willPushForward = canPushPhase(existingPhase)
+      && !["Completed", "Cancelled"].includes(normalizedDraft.status)
+      && normalizedDraft.scheduled_date > existingPhase.scheduled_date
+      && laterPhases.length > 0;
     if (willPushForward) {
-      const updatedPhases = sortedPhases.map((phase, idx) => idx === phaseIndex ? { ...phase, ...normalizedDraft, conflict_override_reason: overrideReason } : { ...phase });
       let cursor = normalizedDraft.scheduled_date;
-      for (let idx = phaseIndex + 1; idx < updatedPhases.length; idx += 1) {
-        cursor = nextWorkingDate(cursor, 1);
-        updatedPhases[idx] = { ...updatedPhases[idx], scheduled_date: cursor };
+      const changedPhases = [
+        { ...existingPhase, ...normalizedDraft },
+        ...laterPhases.map(phase => {
+          cursor = nextWorkingDate(cursor, 1);
+          return { ...phase, scheduled_date: cursor };
+        }).filter((phase, index) => phase.scheduled_date !== laterPhases[index].scheduled_date),
+      ];
+      if (changedPhases.length > 1) {
+        setPushPreview({
+          jobId: jobDatabaseId,
+          sourceJob,
+          changedPhases,
+          summary: changedPhases.map(phase => ({
+            phaseId: phase.id,
+            phase_label: phase.phase_label,
+            original_date: sortedPhases.find(item => item.id === phase.id)?.scheduled_date || "",
+            new_date: phase.scheduled_date,
+            crew_label: phase.crew_id ? `Crew ${findCrewById(crews, phase.crew_id)?.number || "-"}` : "-",
+          })),
+          requiresRescheduleReason: true,
+          reschedule_reason: normalizedDraft.reschedule_reason || "",
+        });
+        setPhaseDraft(null);
+        return;
       }
-      const updatedJob = { ...sourceJob, job_database_id: jobDatabaseId, phases: updatedPhases, databaseBacked: true };
-      const candidateEvents = buildBuilderEvents(updatedJob);
-      const ignoreEventIds = sortedPhases.map(phase => phase.scheduleEventDatabaseId).filter(Boolean);
-      const conflicts = detectCrewConflicts({
-        candidateEvents,
-        existingEvents: scheduleEvents.filter(event => !ignoreEventIds.includes(event.databaseId)),
-        crews,
-      });
-      const summary = updatedPhases.slice(phaseIndex).map(phase => {
-        const original = sortedPhases.find(item => item.id === phase.id);
-        const phaseConflict = conflicts.find(conflict => conflict.candidate.phaseId === phase.id);
-        return {
-          phaseId: phase.id,
-          phase_label: phase.phase_label,
-          original_date: original?.scheduled_date || "",
-          new_date: phase.scheduled_date,
-          crew_label: phase.crew_id ? `Crew ${findCrewById(crews, phase.crew_id)?.number || "-"}` : "-",
-          conflict: !!phaseConflict,
-        };
-      });
-      setPushPreview({
-        jobId: sourceJob.id,
-        updatedJob,
-        originalPhases: sortedPhases,
-        startPhaseIndex: phaseIndex,
-        conflicts,
-        summary,
-        overrideReason,
-        requiresRescheduleReason: updatedPhases.slice(phaseIndex).some(phase => {
-          const originalPhase = sortedPhases.find(item => item.id === phase.id);
-          const phaseScheduleEventDatabaseId = phase.scheduleEventDatabaseId || resolveLoadedBuilderPhaseScheduleEventId(sourceJob.id, jobDatabaseId, phase.phase_key);
-          return !!phaseScheduleEventDatabaseId && !!originalPhase && scheduleTimingChanged(
-            originalPhase.scheduled_date,
-            originalPhase.scheduled_time,
-            originalPhase.end_time,
-            phase.scheduled_date,
-            phase.scheduled_time,
-            originalPhase.end_time
-          );
-        }),
-        reschedule_reason: normalizedDraft.reschedule_reason || "",
-        databaseBacked: true,
-      });
-      setPhaseDraft(null);
-      return;
     }
 
     const updatedJob = {
       ...sourceJob,
       job_database_id: jobDatabaseId,
-      phases: sortedPhases.map((phase, idx) => idx === phaseIndex ? { ...phase, ...normalizedDraft, conflict_override_reason: overrideReason } : { ...phase }),
+      phases: [{ ...existingPhase, ...normalizedDraft }],
     };
     const candidateEvents = buildBuilderEvents(updatedJob);
-    const ignoreEventIds = sortedPhases.map(phase => phase.scheduleEventDatabaseId).filter(Boolean);
+    const ignoreEventIds = [normalizedDraft.scheduleEventDatabaseId];
     const conflicts = detectCrewConflicts({
       candidateEvents,
       existingEvents: scheduleEvents.filter(event => !ignoreEventIds.includes(event.databaseId)),
       crews,
     });
-    if (conflicts.length && !overrideReason) {
+    if (conflicts.length) {
       setConflictState({
         conflicts,
         defaultCrewId: normalizedDraft.crew_id,
         reopen: () => setPhaseDraft(normalizedDraft),
-        onReassign: newCrewId => void saveBuilderPhase({ ...normalizedDraft, crew_id: newCrewId }, ""),
-        onOverride: note => void saveBuilderPhase({ ...normalizedDraft }, note),
+        onReassign: newCrewId => {
+          const reassigned = { ...normalizedDraft, crew_id: newCrewId };
+          setPhaseDraft(reassigned);
+          void saveBuilderPhase(reassigned);
+        },
         onCancel: () => setPhaseDraft(null),
       });
-      setPhaseDraft(null);
       return;
     }
 
@@ -5600,10 +5249,8 @@ export default function AdminWorkspace({
         await createScheduleEvent(scheduleWritePayload);
       }
       setScheduleHistory(prev => [{ id: `sch-${Date.now()}`, type: "builder-phase", jobId: jobDatabaseId, note: `${existingPhase.scheduled_date ? "Updated" : "Scheduled"} ${normalizedDraft.phase_label} for ${normalizedDraft.scheduled_date}` }, ...prev]);
-      if (overrideReason) {
-        setOverrideHistory(prev => [{ id: `ovr-${Date.now()}`, jobId: jobDatabaseId, note: overrideReason, createdAt: new Date().toISOString() }, ...prev]);
-      }
       setPhaseDraftValidation(null);
+      void refreshScheduleEvents();
       void refreshJobs();
       setPhaseDraft(null);
     } catch (error) {
@@ -5611,116 +5258,50 @@ export default function AdminWorkspace({
     }
   };
 
-  const applyPushPreview = async (overrideReason = "", rescheduleReason = "") => {
-    if (!canManageSchedule) return;
-    if (!pushPreview) return;
-    const reasonLengthError = validateRescheduleReasonLength(rescheduleReason);
-    if (reasonLengthError) {
-      setPushPreviewValidation({ field: "reschedule_reason", message: reasonLengthError });
+  const applyPushPreview = async rescheduleReason => {
+    if (!canManageSchedule || !pushPreview) return;
+    const reason = String(rescheduleReason || "").trim();
+    const reasonError = validateRescheduleReasonLength(reason);
+    if (reasonError || !reason) {
+      setPushPreviewValidation({ field: "reschedule_reason", message: reasonError || "A reschedule reason is required." });
       return;
     }
-    setPushPreviewValidation(null);
-    if (pushPreview.databaseBacked) {
-      if (pushPreview.conflicts.length && !overrideReason) {
-        setConflictState({
-          conflicts: pushPreview.conflicts,
-          defaultCrewId: pushPreview.updatedJob.crew_id,
-          reopen: () => {},
-          onReassign: newCrewId => {
-            const revised = JSON.parse(JSON.stringify(pushPreview.updatedJob));
-            revised.phases = revised.phases.map(phase => phase.counts_toward_crew ? { ...phase, crew_id: newCrewId } : phase);
-            setPushPreview({ ...pushPreview, updatedJob: revised, conflicts: [], reschedule_reason: rescheduleReason });
-            setConflictState(null);
-          },
-          onOverride: note => applyPushPreview(note, rescheduleReason),
-          onCancel: () => { setPushPreview(null); },
-        });
-        setPushPreview(null);
-        return;
-      }
 
-      const jobDatabaseId = pushPreview.updatedJob.job_database_id || pushPreview.updatedJob.databaseId || pushPreview.updatedJob.id;
-      const originalPhases = pushPreview.originalPhases || [];
-      const affectedPhases = (pushPreview.updatedJob.phases || []).slice(pushPreview.startPhaseIndex || 0);
-      const changedPersistedPhases = affectedPhases.filter(phase => {
-        const phaseScheduleEventDatabaseId = phase.scheduleEventDatabaseId || resolveLoadedBuilderPhaseScheduleEventId(pushPreview.jobId, jobDatabaseId, phase.phase_key);
-        if (!phaseScheduleEventDatabaseId) {
-          return false;
-        }
-
-        const originalPhase = originalPhases.find(item => item.id === phase.id);
-        if (!originalPhase) {
-          return false;
-        }
-
-        return scheduleTimingChanged(
-          originalPhase.scheduled_date,
-          originalPhase.scheduled_time,
-          originalPhase.end_time,
-          phase.scheduled_date,
-          phase.scheduled_time,
-          originalPhase.end_time
-        );
-      });
-
-      if (changedPersistedPhases.length > 0 && !String(rescheduleReason || "").trim()) {
-        setPushPreviewValidation({ field: "reschedule_reason", message: "A push-forward reason is required because one or more existing scheduled phases are being rescheduled." });
-        return;
-      }
-
-      try {
-        for (const phase of affectedPhases) {
-          const scheduleEventDatabaseId = phase.scheduleEventDatabaseId || resolveLoadedBuilderPhaseScheduleEventId(pushPreview.jobId, jobDatabaseId, phase.phase_key);
-          const originalPhase = originalPhases.find(item => item.id === phase.id);
-          const phaseRescheduleReason = originalPhase && scheduleTimingChanged(
-            originalPhase.scheduled_date,
-            originalPhase.scheduled_time,
-            originalPhase.end_time,
-            phase.scheduled_date,
-            phase.scheduled_time,
-            originalPhase.end_time
-          )
-            ? String(rescheduleReason || "").trim() || null
-            : null;
-          const scheduleWritePayload = {
-            job_id: jobDatabaseId,
-            crew_id: phase.crew_id || null,
-            scheduled_date: phase.scheduled_date,
-            start_time: phase.scheduled_time || null,
-            builder_step: toDatabaseBuilderStep(phase.phase_key),
-            status: calendarStatusToDatabaseStatus(phase.status),
-            notes: phase.notes || null,
-            reschedule_reason: phaseRescheduleReason,
-          };
-
-          if (scheduleEventDatabaseId) {
-            const updatedScheduleRow = await updateScheduleEvent(scheduleEventDatabaseId, scheduleWritePayload);
-            rememberLatestRescheduleReason(updatedScheduleRow.id, updatedScheduleRow.last_reschedule_reason || phaseRescheduleReason);
-            phase.scheduleEventDatabaseId = updatedScheduleRow.id;
-            phase.work_order_number = updatedScheduleRow.work_order_number || phase.work_order_number || "";
-            phase.last_reschedule_reason = updatedScheduleRow.last_reschedule_reason || phaseRescheduleReason || phase.last_reschedule_reason || "";
-            continue;
-          }
-
-          const createdScheduleRow = await createScheduleEvent(scheduleWritePayload);
-          phase.scheduleEventDatabaseId = createdScheduleRow.id;
-          phase.work_order_number = createdScheduleRow.work_order_number || phase.work_order_number || "";
-          phase.last_reschedule_reason = createdScheduleRow.last_reschedule_reason || phase.last_reschedule_reason || "";
-        }
-
-        setScheduleHistory(prev => [{ id: `sch-${Date.now()}`, type: "builder-push", jobId: jobDatabaseId, note: "Builder phases shifted forward in order." }, ...prev]);
-        if (overrideReason) {
-          setOverrideHistory(prev => [{ id: `ovr-${Date.now()}`, jobId: jobDatabaseId, note: overrideReason, createdAt: new Date().toISOString() }, ...prev]);
-        }
-        setPushPreviewValidation(null);
-        void refreshJobs();
-        setPushPreview(null);
-      } catch (error) {
-        setPushPreviewValidation({ field: null, message: buildScheduleErrorMessage("apply the builder schedule push", error) });
-      }
+    if (scheduleError || scheduleLoading) {
+      setPushPreviewValidation({ field: null, message: "Calendar data is unavailable. Refresh before scheduling." });
       return;
     }
-    setPushPreviewValidation({ field: null, message: "This builder schedule push cannot be persisted until the workflow is backed by schedule_events." });
+    const { changedPhases, sourceJob, jobId } = pushPreview;
+    const eventIds = new Set(changedPhases.map(phase => phase.scheduleEventDatabaseId));
+    const conflicts = detectCrewConflicts({
+      candidateEvents: buildBuilderEvents({ ...sourceJob, phases: changedPhases }),
+      existingEvents: scheduleEvents.filter(event => !eventIds.has(event.databaseId)),
+      crews,
+    });
+    if (conflicts.length) {
+      setPushPreviewValidation({ field: null, message: "The proposed push conflicts with scheduled crew work. Edit the affected phases to resolve the conflict." });
+      return;
+    }
+
+    try {
+      await saveBuilderScheduleBatch(jobId, changedPhases.map((phase, index) => ({
+        id: phase.scheduleEventDatabaseId,
+        expected_updated_at: phase.updated_at ?? null,
+        scheduled_date: phase.scheduled_date,
+        start_time: phase.scheduled_time || null,
+        crew_id: phase.crew_id || null,
+        notes: phase.notes || null,
+        status: index === 0 ? calendarStatusToDatabaseStatus(phase.status) : undefined,
+        reschedule_reason: reason,
+      })), false);
+      setScheduleHistory(prev => [{ id: `sch-${Date.now()}`, type: "builder-push", jobId, note: "Builder phases shifted forward in order." }, ...prev]);
+      setPushPreview(null);
+      setPushPreviewValidation(null);
+      void refreshScheduleEvents();
+      void refreshJobs();
+    } catch (error) {
+      setPushPreviewValidation({ field: null, message: buildScheduleErrorMessage("apply the builder schedule push", error) });
+    }
   };
 
   const saveCustomerEdit = async draft => {
@@ -5894,15 +5475,15 @@ export default function AdminWorkspace({
         />
       );
     }
-    if (section === "dashboard") return <DashboardHomeSection tickets={tickets} jobs={jobs} events={allEvents} conflicts={activeConflicts} setSection={navigateToAdminSection} />;
-    if (section === "tickets") return <EstimateTicketsSection tickets={tickets} ticketsLoading={ticketsLoading} ticketsError={ticketsError} onSelectTicket={ticket => setSelectedTicketId(ticket.id)} onScheduleTicket={openResidentialSchedule} jobs={jobs} scheduledEstimateDatabaseIds={scheduledEstimateDatabaseIds} />;
-    if (section === "calendar") return <CalendarSection events={scheduleEvents} crews={crews} onOpenJob={openCalendarRecord} focusDate={calendarFocusDate} pendingResidentialDraft={canManageSchedule ? residentialDraft : null} onPendingResidentialDraftChange={setResidentialDraft} onSavePendingResidentialSchedule={saveResidentialSchedule} onCancelPendingResidentialSchedule={() => { setResidentialDraft(null); setResidentialValidation(null); }} pendingBuilderSchedule={canManageSchedule ? builderScheduleDraft : null} onPendingBuilderScheduleChange={setBuilderScheduleDraft} onSavePendingBuilderSchedule={saveBuilderSchedule} onCancelPendingBuilderSchedule={() => { setBuilderScheduleDraft(null); setBuilderScheduleValidation(null); }} readOnly={calendarReadOnly} loading={scheduleLoading} error={scheduleError} residentialValidation={residentialValidation} onResidentialValidationReset={() => setResidentialValidation(null)} builderValidation={builderScheduleValidation} onBuilderValidationReset={() => setBuilderScheduleValidation(null)} />;
+    if (section === "dashboard") return <DashboardHomeSection tickets={tickets} jobs={jobs} events={scheduleEvents} conflicts={activeConflicts} setSection={navigateToAdminSection} />;
+    if (section === "tickets") return <><InquiryQueue role={appRole} /><EstimateTicketsSection tickets={tickets} ticketsLoading={ticketsLoading} ticketsError={ticketsError} onSelectTicket={ticket => setSelectedTicketId(ticket.id)} onScheduleTicket={openResidentialSchedule} jobs={jobs} scheduledEstimateDatabaseIds={scheduledEstimateDatabaseIds} /></>;
+    if (section === "calendar") return <CalendarSection events={scheduleEvents} crews={crews} onOpenJob={openCalendarRecord} focusDate={calendarFocusDate} pendingResidentialDraft={canManageSchedule ? residentialDraft : null} onPendingResidentialDraftChange={setResidentialDraft} onSavePendingResidentialSchedule={saveResidentialSchedule} onCancelPendingResidentialSchedule={() => { setResidentialDraft(null); setResidentialValidation(null); }} readOnly={calendarReadOnly} loading={scheduleLoading} error={scheduleError} residentialValidation={residentialValidation} onResidentialValidationReset={() => setResidentialValidation(null)} />;
     if (section === "jobs") return <JobsSection jobs={jobs} crews={crews} loading={jobsLoading} error={jobsError} onSelectJob={jobId => setSelectedJobId(jobId)} onCreateBuilderJob={openBuilderJobModal} canCreateBuilderJob={canManageSchedule} />;
     if (section === "customers") return <CustomersSection customers={customers} loading={customersLoading} error={customersError} tickets={tickets} jobs={jobs} onSelectCustomer={openQuickViewForCustomer} search={customerSearch} onSearchChange={setCustomerSearch} typeFilter={customerTypeFilter} onTypeFilterChange={setCustomerTypeFilter} statusFilter={customerStatusFilter} onStatusFilterChange={setCustomerStatusFilter} />;
     if (section === "crews") return <CrewsSection crews={crews} jobs={jobs} onCreateCrew={createCrew} onUpdateCrew={updateCrew} />;
     if (section === "builders") return <BuildersSection builders={builders} buildersLoading={buildersLoading} buildersError={buildersError} jobs={jobs} crews={crews} onCreateBuilderJob={openBuilderJobModal} onCreateBuilder={() => setBuilderRecordDraft({ name: "", contact: "", phone: "", communities: "" })} onOpenJob={jobId => setSelectedJobId(jobId)} />;
     if (section === "finance") return <FinanceDashboard financeView={financeView} onFinanceViewChange={setFinanceView} appRole={appRole} jobs={jobs} jobsLoading={jobsLoading} />;
-    return <SettingsSection settings={settings} onUpdateSettings={patch => setSettings(prev => ({ ...prev, ...patch }))} historyCounts={{ scheduleChanges: scheduleHistory.length, overrides: overrideHistory.length }} />;
+    return <SettingsSection settings={settings} onUpdateSettings={patch => setSettings(prev => ({ ...prev, ...patch }))} historyCounts={{ scheduleChanges: scheduleHistory.length, overrides: 0 }} />;
   })();
 
   return (
@@ -5952,7 +5533,7 @@ export default function AdminWorkspace({
         />
       )}
 
-      {canManageSchedule && builderDraft && <BuilderJobModal draft={builderDraft} crews={crews} builders={builders} onClose={() => setBuilderDraft(null)} onSave={createBuilderJob} />}
+      {canManageSchedule && builderDraft && <BuilderJobModal draft={builderDraft} builders={builders} onClose={() => setBuilderDraft(null)} onSave={createBuilderJob} />}
       {hasFullAccess(appRole) && builderRecordDraft && <BuilderRecordModal draft={builderRecordDraft} onClose={() => setBuilderRecordDraft(null)} onSave={createBuilderRecord} />}
       {customerEditTarget && customerEditOpen && (
         <CustomerEditModal
@@ -5991,24 +5572,24 @@ export default function AdminWorkspace({
           crews={crews}
           profileDisplayNames={profileDisplayNames}
           onClose={() => setPhaseDetailState(null)}
-          onSchedule={() => {
+          onSchedule={canManageSchedule ? () => {
             const { job_id, phase_id } = phaseDetailState;
             setPhaseDetailState(null);
             openPhaseEdit(job_id, phase_id);
-          }}
-          onEdit={() => {
+          } : undefined}
+          onEdit={canManageSchedule ? () => {
             const { job_id, phase_id } = phaseDetailState;
             setPhaseDetailState(null);
             openPhaseEdit(job_id, phase_id);
-          }}
-          onReschedule={() => {
+          } : undefined}
+          onReschedule={canManageSchedule ? () => {
             const { job_id, phase_id } = phaseDetailState;
             setPhaseDetailState(null);
             openPhaseEdit(job_id, phase_id);
-          }}
+          } : undefined}
         />
       )}
-      {canManageSchedule && pushPreview && <PushSummaryModal preview={pushPreview} onClose={() => { setPushPreview(null); setPushPreviewValidation(null); }} onConfirm={reason => applyPushPreview("", reason)} validation={pushPreviewValidation} onValidationReset={() => setPushPreviewValidation(null)} />}
+      {canManageSchedule && pushPreview && <PushSummaryModal preview={pushPreview} onClose={() => { setPushPreview(null); setPushPreviewValidation(null); }} onConfirm={applyPushPreview} validation={pushPreviewValidation} onValidationReset={() => setPushPreviewValidation(null)} />}
       {canManageSchedule && weekendOverrideState && (
         <WeekendOverrideModal
           state={weekendOverrideState}
@@ -6032,10 +5613,6 @@ export default function AdminWorkspace({
           onApplyReassign={crewId => {
             setConflictState(null);
             conflictState.onReassign?.(crewId);
-          }}
-          onApplyOverride={note => {
-            setConflictState(null);
-            conflictState.onOverride?.(note);
           }}
           onCancelChange={() => {
             setConflictState(null);

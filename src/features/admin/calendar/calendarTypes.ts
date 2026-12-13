@@ -132,6 +132,7 @@ export interface ScheduleCalendarPhase {
   scheduled_date: string;
   scheduled_time: string;
   end_time?: string;
+  updated_at?: string | null;
   crew_id: string;
   work_order_number: string;
   day_capacity_used: number;

@@ -250,7 +250,9 @@ async function fetchScheduleRowsWithFallback(eventId?: string) {
 export async function fetchScheduleEvents() {
   try {
     const data = await fetchScheduleRowsWithFallback();
-    return (data || []).map(toScheduleRow);
+    if (!data) return [];
+    if (!Array.isArray(data)) throw new Error("Expected a list of calendar events.");
+    return data.map(toScheduleRow);
   } catch (error) {
     throwScheduleServiceError("Unable to load calendar", error);
   }
@@ -263,6 +265,28 @@ async function fetchScheduleEventById(eventId: string) {
   } catch (error) {
     throwScheduleServiceError(`Unable to load calendar event ${eventId}`, error);
   }
+}
+
+export async function completeScheduleSiteVisit(estimateId: string, eventId: string) {
+  const { error } = await supabase.rpc("complete_schedule_site_visit", {
+    estimate_key: estimateId,
+    event_key: eventId,
+  });
+  if (error) throwScheduleServiceError("Unable to complete the linked site visit", error);
+}
+
+interface BuilderScheduleChange extends ScheduleEventWritePayload {
+  id?: string;
+  expected_updated_at?: string | null;
+}
+
+export async function saveBuilderScheduleBatch(jobId: string, changes: BuilderScheduleChange[], initialSchedule: boolean) {
+  const { error } = await supabase.rpc("save_builder_schedule_batch", {
+    job_key: jobId,
+    changes,
+    initial_schedule: initialSchedule,
+  });
+  if (error) throwScheduleServiceError("Unable to save the builder phases", error);
 }
 
 export async function createScheduleEvent(payload: ScheduleEventWritePayload) {

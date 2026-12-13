@@ -17,8 +17,6 @@ export interface EstimateForm {
   email: string;
   addr: string;
   city: string;
-  fileCount: number;
-  fileNames: string[];
 }
 
 export interface EstimateRow {
@@ -72,6 +70,7 @@ export interface EstimatePricing {
 }
 
 export interface EstimateTypeOption {
+  jobType: "driveway" | "patio" | "sidewalk" | "slab" | "flatwork" | "repair" | "foundation" | "other" | "asphalt";
   id: string;
   label: string;
   sqft: boolean;

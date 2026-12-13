@@ -106,7 +106,7 @@ export default function TicketDetail({ ticket, onBack, onUpdate }: TicketDetailP
             {/* Files */}
             {t.files&&t.files.length>0&&<div style={{background:B.white,borderRadius:8,padding:"18px",border:"0.5px solid var(--color-border-tertiary)"}}>
               <h3 style={{fontSize:".82rem",fontWeight:700,color:B.dark,textTransform:"uppercase",letterSpacing:.5,marginBottom:12}}>
-                <i className="ti ti-paperclip" style={{marginRight:6,color:B.bronze}} aria-hidden="true"/>Files Uploaded ({t.files.length})
+                <i className="ti ti-paperclip" style={{marginRight:6,color:B.bronze}} aria-hidden="true"/>Legacy filenames only ({t.files.length})
               </h3>
               <div style={{display:"flex",flexDirection:"column",gap:6}}>
                 {t.files.map((f,i)=><div key={i} style={{display:"flex",alignItems:"center",gap:8,padding:"6px 10px",background:B.sandD,borderRadius:6}}>

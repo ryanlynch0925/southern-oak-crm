@@ -1,3 +1,4 @@
+import { canManagePricing, type AppRole } from "../auth/roles";
 import { supabase } from "../../../lib/supabase";
 import type {
   CreateEstimateRateSetInput,
@@ -117,6 +118,12 @@ export class EstimateRateServiceError extends Error {
   }
 }
 
+function requirePricingAccess(role: AppRole | null) {
+  if (!canManagePricing(role)) {
+    throw new EstimateRateServiceError("Pricing access denied.", "FORBIDDEN");
+  }
+}
+
 function getErrorMessage(error: unknown) {
   if (error instanceof Error) {
     return error.message;
@@ -159,6 +166,16 @@ function unwrapRpcError(error: unknown) {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isRateSet(value: unknown): value is DatabaseEstimateRateSetRecord {
+  return isRecord(value) && typeof value.id === "string" && typeof value.name === "string"
+    && typeof value.version_number === "number";
+}
+
+function isRateItem(value: unknown): value is DatabaseEstimateRateItemRecord {
+  return isRecord(value) && typeof value.id === "string" && typeof value.rate_key === "string"
+    && typeof value.rate_set_id === "string";
 }
 
 function readString(value: unknown) {
@@ -313,7 +330,8 @@ function serializeRateItemPayload(input: UpsertEstimateRateItemInput) {
   };
 }
 
-export async function fetchEstimateRateSets() {
+export async function fetchEstimateRateSets(role: AppRole | null) {
+  requirePricingAccess(role);
   const { data, error } = await supabase
     .from("estimate_rate_sets")
     .select(ESTIMATE_RATE_SET_SELECT)
@@ -328,7 +346,8 @@ export async function fetchEstimateRateSets() {
   return (data || []).map((record) => mapEstimateRateSet(record as DatabaseEstimateRateSetRecord));
 }
 
-export async function fetchEstimateRateSetById(rateSetId: string) {
+export async function fetchEstimateRateSetById(role: AppRole | null, rateSetId: string) {
+  requirePricingAccess(role);
   const { data, error } = await supabase
     .from("estimate_rate_sets")
     .select(ESTIMATE_RATE_SET_WITH_ITEMS_SELECT)
@@ -342,7 +361,8 @@ export async function fetchEstimateRateSetById(rateSetId: string) {
   return mapEstimateRateSetWithItems(data as DatabaseEstimateRateSetWithItemsRecord);
 }
 
-export async function fetchActiveEstimateRateSet() {
+export async function fetchActiveEstimateRateSet(role: AppRole | null) {
+  requirePricingAccess(role);
   const { data, error } = await supabase
     .from("estimate_rate_sets")
     .select(ESTIMATE_RATE_SET_WITH_ITEMS_SELECT)
@@ -360,7 +380,8 @@ export async function fetchActiveEstimateRateSet() {
   return mapEstimateRateSetWithItems(data as DatabaseEstimateRateSetWithItemsRecord);
 }
 
-export async function createEstimateRateSet(input: CreateEstimateRateSetInput) {
+export async function createEstimateRateSet(role: AppRole | null, input: CreateEstimateRateSetInput) {
+  requirePricingAccess(role);
   const { data, error } = await supabase.rpc("upsert_estimate_rate_set", {
     p_rate_set_id: null,
     p_payload: serializeRateSetPayload(input),
@@ -370,17 +391,19 @@ export async function createEstimateRateSet(input: CreateEstimateRateSetInput) {
     throw unwrapRpcError(error);
   }
 
-  if (!isRecord(data)) {
+  if (!isRateSet(data)) {
     throw new EstimateRateServiceError("The estimate rate set create response was incomplete.");
   }
 
-  return mapEstimateRateSet(data as DatabaseEstimateRateSetRecord);
+  return mapEstimateRateSet(data);
 }
 
 export async function updateEstimateRateSet(
+  role: AppRole | null,
   rateSetId: string,
   input: CreateEstimateRateSetInput
 ) {
+  requirePricingAccess(role);
   const { data, error } = await supabase.rpc("upsert_estimate_rate_set", {
     p_rate_set_id: rateSetId,
     p_payload: serializeRateSetPayload(input),
@@ -390,17 +413,19 @@ export async function updateEstimateRateSet(
     throw unwrapRpcError(error);
   }
 
-  if (!isRecord(data)) {
+  if (!isRateSet(data)) {
     throw new EstimateRateServiceError("The estimate rate set update response was incomplete.");
   }
 
-  return mapEstimateRateSet(data as DatabaseEstimateRateSetRecord);
+  return mapEstimateRateSet(data);
 }
 
 export async function upsertEstimateRateItem(
+  role: AppRole | null,
   rateSetId: string,
   input: UpsertEstimateRateItemInput
 ) {
+  requirePricingAccess(role);
   const { data, error } = await supabase.rpc("upsert_estimate_rate_item", {
     p_rate_set_id: rateSetId,
     p_rate_item_id: input.id || null,
@@ -411,14 +436,15 @@ export async function upsertEstimateRateItem(
     throw unwrapRpcError(error);
   }
 
-  if (!isRecord(data)) {
+  if (!isRateItem(data)) {
     throw new EstimateRateServiceError("The estimate rate item save response was incomplete.");
   }
 
-  return mapEstimateRateItem(data as DatabaseEstimateRateItemRecord);
+  return mapEstimateRateItem(data);
 }
 
-export async function deleteEstimateRateItem(rateItemId: string) {
+export async function deleteEstimateRateItem(role: AppRole | null, rateItemId: string) {
+  requirePricingAccess(role);
   const { data, error } = await supabase.rpc("delete_estimate_rate_item", {
     p_rate_item_id: rateItemId,
   });
@@ -438,7 +464,8 @@ export async function deleteEstimateRateItem(rateItemId: string) {
   };
 }
 
-export async function activateEstimateRateSet(rateSetId: string) {
+export async function activateEstimateRateSet(role: AppRole | null, rateSetId: string) {
+  requirePricingAccess(role);
   const { data, error } = await supabase.rpc("activate_estimate_rate_set", {
     p_rate_set_id: rateSetId,
   });
@@ -447,9 +474,9 @@ export async function activateEstimateRateSet(rateSetId: string) {
     throw unwrapRpcError(error);
   }
 
-  if (!isRecord(data)) {
+  if (!isRateSet(data)) {
     throw new EstimateRateServiceError("The estimate rate set activation response was incomplete.");
   }
 
-  return mapEstimateRateSet(data as DatabaseEstimateRateSetRecord);
+  return mapEstimateRateSet(data);
 }

@@ -1,3 +1,4 @@
+import { canAccessExpenses, canAccessFinance, type AppRole } from "../auth/roles";
 import { supabase } from "../../../lib/supabase";
 
 interface SupabaseErrorSummary {
@@ -29,6 +30,8 @@ interface PaymentRow {
   reference_number: string | null;
   notes: string | null;
   created_at: string;
+  reversed_at: string | null;
+  reversal_reason: string | null;
 }
 
 interface ExpenseRow {
@@ -49,8 +52,9 @@ interface ExpenseRow {
 interface FinanceOverviewSummaryRow {
   total_revenue: number | string | null;
   unpaid_balance: number | string | null;
-  total_expenses: number | string | null;
-  net_profit: number | string | null;
+  total_expenses?: number | string | null;
+  net_profit?: number | string | null;
+  billed_total: number | string;
 }
 
 interface CustomerLookupRow {
@@ -122,7 +126,9 @@ export interface FinancePaymentRecord {
   notes: string;
   createdAt: string;
   customerJob: string;
-  remainingBalance: number;
+  remainingBalance: number | null;
+  reversedAt: string | null;
+  reversalReason: string | null;
 }
 
 export interface FinanceExpenseRecord {
@@ -156,11 +162,13 @@ export interface FinanceExpensesSnapshot {
 export interface FinanceOverviewSummary {
   totalRevenue: number;
   unpaidBalance: number;
-  totalExpenses: number;
-  netProfit: number;
+  totalExpenses: number | null;
+  cashLessExpenses: number | null;
+  billedTotal: number;
 }
 
 export interface CreatePaymentInput {
+  requestId: string;
   invoiceId: string;
   paymentDate: string;
   amount: number;
@@ -223,8 +231,9 @@ function throwFinanceServiceError(context: string, error: unknown): never {
 }
 
 function toMoney(value: number | string | null | undefined) {
-  const numeric = Number(value || 0);
-  return Number.isFinite(numeric) ? numeric : 0;
+  const numeric = Number(value ?? 0);
+  if (!Number.isFinite(numeric)) throw new Error("A finance record has an invalid amount. Review the source data.");
+  return numeric;
 }
 
 function toStatusLabel(value: string | null | undefined) {
@@ -287,107 +296,83 @@ function formatCustomerName(customer: CustomerLookupRow | null | undefined) {
   return customer.company_name?.trim() || fullName || "Unknown Customer";
 }
 
-async function fetchCustomerLookup(customerIds: string[]) {
-  if (customerIds.length === 0) {
-    return new Map<string, CustomerLookupRow>();
+async function fetchFinanceLookup<Row extends { id: string }>(table: string, columns: string, ids: string[]) {
+  const rows = new Map<string, Row>();
+  for (let offset = 0; offset < ids.length; offset += 100) {
+    const { data, error } = await supabase.from(table).select(columns).in("id", ids.slice(offset, offset + 100));
+    if (error) throwFinanceServiceError(`Unable to load finance ${table}`, error);
+    for (const row of (data || []) as unknown as Row[]) rows.set(row.id, row);
   }
-
-  const { data, error } = await supabase
-    .from("customers")
-    .select("id, first_name, last_name, company_name")
-    .in("id", customerIds);
-
-  if (error) {
-    throwFinanceServiceError("Unable to load finance customers", error);
-  }
-
-  return new Map((data || []).map((row) => [row.id, row as CustomerLookupRow]));
+  return rows;
 }
 
-async function fetchJobLookup(jobIds: string[]) {
-  if (jobIds.length === 0) {
-    return new Map<string, JobLookupRow>();
-  }
-
-  const { data, error } = await supabase
-    .from("jobs")
-    .select("id, job_name")
-    .in("id", jobIds);
-
-  if (error) {
-    throwFinanceServiceError("Unable to load finance jobs", error);
-  }
-
-  return new Map((data || []).map((row) => [row.id, row as JobLookupRow]));
+function fetchCustomerLookup(customerIds: string[]) {
+  return fetchFinanceLookup<CustomerLookupRow>("customers", "id, first_name, last_name, company_name", customerIds);
 }
 
-async function fetchInvoiceSummaryRows(orderMode: "receivables" | "revenue") {
-  let query = supabase
-    .from("invoice_payment_summary")
-    .select("invoice_id, customer_id, job_id, invoice_number, invoice_date, due_date, total_amount, status, amount_paid, balance_due");
-
-  query = orderMode === "revenue"
-    ? query.order("invoice_date", { ascending: false })
-    : query.order("due_date", { ascending: true })
-      .order("invoice_date", { ascending: false });
-
-  const { data, error } = await query;
-
-  if (error) {
-    throwFinanceServiceError(
-      orderMode === "revenue" ? "Unable to load revenue invoices" : "Unable to load receivables",
-      error
-    );
-  }
-
-  return (data || []) as FinanceRevenueSourceRow[];
+function fetchJobLookup(jobIds: string[]) {
+  return fetchFinanceLookup<JobLookupRow>("jobs", "id, job_name", jobIds);
 }
 
-async function fetchPaymentRows() {
-  const { data, error } = await supabase
-    .from("payments")
-    .select("id, invoice_id, payment_date, amount, payment_method, reference_number, notes, created_at")
-    .order("payment_date", { ascending: false })
-    .order("created_at", { ascending: false });
-
-  if (error) {
-    throwFinanceServiceError("Unable to load payments", error);
+async function readFinancePages<Row>(
+  fetchPage: (from: number, to: number) => PromiseLike<{ data: unknown; error: unknown }>,
+  context: string
+) {
+  const rows: Row[] = [];
+  const pageSize = 250;
+  for (let offset = 0; ; offset += pageSize) {
+    const { data, error } = await fetchPage(offset, offset + pageSize - 1);
+    if (error) throwFinanceServiceError(context, error);
+    const page = (data || []) as Row[];
+    rows.push(...page);
+    if (page.length < pageSize) return rows;
   }
-
-  return (data || []) as PaymentRow[];
 }
 
-async function fetchExpenseRows() {
-  const { data, error } = await supabase
-    .from("expenses")
+function fetchInvoiceSummaryRows(orderMode: "receivables" | "revenue") {
+  return readFinancePages<FinanceRevenueSourceRow>((from, to) => {
+    let query = supabase.from("invoice_payment_summary")
+      .select("invoice_id, customer_id, job_id, invoice_number, invoice_date, due_date, total_amount, status, amount_paid, balance_due");
+    if (orderMode === "receivables") query = query.order("due_date", { ascending: true });
+    return query.order("invoice_date", { ascending: false }).order("invoice_id").range(from, to);
+  }, orderMode === "revenue" ? "Unable to load revenue invoices" : "Unable to load receivables");
+}
+
+function fetchPaymentRows() {
+  return readFinancePages<PaymentRow>((from, to) => supabase.from("payments")
+    .select("id, invoice_id, payment_date, amount, payment_method, reference_number, notes, created_at, reversed_at, reversal_reason")
+    .order("payment_date", { ascending: false }).order("created_at", { ascending: false })
+    .order("id").range(from, to), "Unable to load payments");
+}
+
+function fetchExpenseRows() {
+  return readFinancePages<ExpenseRow>((from, to) => supabase.from("expenses")
     .select("id, job_id, expense_date, category, vendor, description, amount, payment_method, receipt_url, notes, created_at, updated_at")
-    .order("expense_date", { ascending: false })
-    .order("created_at", { ascending: false });
-
-  if (error) {
-    throwFinanceServiceError("Unable to load expenses", error);
-  }
-
-  return (data || []) as ExpenseRow[];
+    .order("expense_date", { ascending: false }).order("created_at", { ascending: false })
+    .order("id").range(from, to), "Unable to load expenses");
 }
 
-export async function fetchFinanceOverviewSummary(): Promise<FinanceOverviewSummary> {
-  const { data, error } = await supabase
-    .from("finance_dashboard_summary")
-    .select("total_revenue, unpaid_balance, total_expenses, net_profit")
-    .maybeSingle();
+export async function fetchFinanceOverviewSummary(role: AppRole | null): Promise<FinanceOverviewSummary> {
+  if (!canAccessFinance(role)) throw new Error("Finance access denied.");
+  const includeExpenses = canAccessExpenses(role);
+  const summary = supabase.from("finance_dashboard_summary");
+  const { data, error } = includeExpenses
+    ? await summary.select("total_revenue, unpaid_balance, billed_total, total_expenses, net_profit").maybeSingle()
+    : await summary.select("total_revenue, unpaid_balance, billed_total").maybeSingle();
 
   if (error) {
     throwFinanceServiceError("Unable to load finance overview summary", error);
   }
 
-  const row = (data || null) as FinanceOverviewSummaryRow | null;
+  if (!data) throw new Error("Finance totals are unavailable.");
+  const row = data as FinanceOverviewSummaryRow;
 
   return {
     totalRevenue: toMoney(row?.total_revenue),
     unpaidBalance: toMoney(row?.unpaid_balance),
-    totalExpenses: toMoney(row?.total_expenses),
-    netProfit: toMoney(row?.net_profit),
+    totalExpenses: includeExpenses && row?.total_expenses != null ? toMoney(row.total_expenses) : null,
+    cashLessExpenses: includeExpenses && row.net_profit != null ? toMoney(row.net_profit) : null,
+    billedTotal: toMoney(row.billed_total),
   };
 }
 
@@ -446,41 +431,6 @@ function mapPayments(
   receivables: FinanceReceivableRecord[]
 ) {
   const receivableByInvoiceId = new Map(receivables.map((row) => [row.invoiceId, row]));
-  const historicalBalanceByPaymentId = new Map<string, number>();
-  const paymentsByInvoiceId = new Map<string, PaymentRow[]>();
-
-  for (const paymentRow of paymentRows) {
-    const existingRows = paymentsByInvoiceId.get(paymentRow.invoice_id) || [];
-    existingRows.push(paymentRow);
-    paymentsByInvoiceId.set(paymentRow.invoice_id, existingRows);
-  }
-
-  for (const [invoiceId, invoicePayments] of paymentsByInvoiceId.entries()) {
-    const receivable = receivableByInvoiceId.get(invoiceId);
-    const totalAmount = receivable?.totalAmount;
-
-    if (typeof totalAmount !== "number") {
-      continue;
-    }
-
-    const orderedPayments = [...invoicePayments].sort((left, right) => {
-      const paymentDateCompare = String(left.payment_date || "").localeCompare(String(right.payment_date || ""));
-      if (paymentDateCompare !== 0) return paymentDateCompare;
-
-      const createdAtCompare = String(left.created_at || "").localeCompare(String(right.created_at || ""));
-      if (createdAtCompare !== 0) return createdAtCompare;
-
-      return String(left.id || "").localeCompare(String(right.id || ""));
-    });
-
-    let cumulativePaid = 0;
-
-    for (const orderedPayment of orderedPayments) {
-      cumulativePaid += toMoney(orderedPayment.amount);
-      historicalBalanceByPaymentId.set(orderedPayment.id, Math.max(totalAmount - cumulativePaid, 0));
-    }
-  }
-
   return paymentRows.map((row) => {
     const receivable = receivableByInvoiceId.get(row.invoice_id);
     const customerJob = receivable
@@ -497,7 +447,9 @@ function mapPayments(
       notes: row.notes?.trim() || "",
       createdAt: row.created_at,
       customerJob,
-      remainingBalance: historicalBalanceByPaymentId.get(row.id) ?? receivable?.balanceDue ?? 0,
+      remainingBalance: receivable?.balanceDue ?? null,
+      reversedAt: row.reversed_at,
+      reversalReason: row.reversal_reason,
     } satisfies FinancePaymentRecord;
   });
 }
@@ -547,46 +499,61 @@ export async function fetchFinanceRevenueSnapshot(): Promise<FinanceRevenueSnaps
   };
 }
 
-export async function fetchFinanceExpensesSnapshot(): Promise<FinanceExpensesSnapshot> {
+export async function fetchFinanceExpensesSnapshot(role: AppRole | null): Promise<FinanceExpensesSnapshot> {
+  if (!canAccessExpenses(role)) throw new Error("Expense access denied.");
   const expenseRows = await fetchExpenseRows();
   return {
     expenses: mapExpenses(expenseRows),
   };
 }
 
-export async function createPayment(input: CreatePaymentInput) {
-  const { error } = await supabase
-    .from("payments")
-    .insert({
-      invoice_id: input.invoiceId,
-      payment_date: input.paymentDate,
-      amount: input.amount,
-      payment_method: input.paymentMethod || null,
-      reference_number: input.referenceNumber?.trim() || null,
-      notes: input.notes?.trim() || null,
-    });
-
-  if (error) {
-    throwFinanceServiceError("Unable to save payment", error);
-  }
+export interface PreparedInvoiceDraft {
+  invoice_id: string;
+  reference: string;
+  allocation: "full" | "deposit" | "balance";
+  amount: number;
 }
 
-export async function createExpense(input: CreateExpenseInput) {
-  const { error } = await supabase
-    .from("expenses")
-    .insert({
-      job_id: input.jobId || null,
-      expense_date: input.expenseDate,
-      category: input.category,
-      vendor: input.vendor?.trim() || null,
-      description: input.description.trim(),
-      amount: input.amount,
-      payment_method: input.paymentMethod?.trim() || null,
-      receipt_url: input.receiptUrl?.trim() || null,
-      notes: input.notes?.trim() || null,
-    });
+export async function prepareInvoiceDrafts(jobId: string): Promise<PreparedInvoiceDraft[]> {
+  const { data, error } = await supabase.rpc("prepare_quote_invoice_drafts", { job_key: jobId });
+  if (error) throwFinanceServiceError("Unable to prepare invoice drafts", error);
+  if (!data?.length) throw new Error("No invoice drafts were returned.");
+  return data;
+}
 
-  if (error) {
-    throwFinanceServiceError("Unable to save expense", error);
-  }
+export async function createPayment(input: CreatePaymentInput) {
+  const { error } = await supabase.rpc("record_invoice_receipt", {
+    invoice_key: input.invoiceId,
+    receipt_key: input.requestId,
+    received_on: input.paymentDate,
+    receipt_amount: input.amount,
+    method: input.paymentMethod || null,
+    receipt_reference: input.referenceNumber?.trim() || null,
+    receipt_notes: input.notes?.trim() || null,
+  });
+  if (error) throwFinanceServiceError("Unable to save payment", error);
+}
+
+export async function reversePayment(paymentId: string, reason: string) {
+  const { error } = await supabase.rpc("reverse_invoice_receipt", {
+    payment_key: paymentId,
+    reason: reason.trim(),
+  });
+  if (error) throwFinanceServiceError("Unable to reverse payment entry", error);
+}
+
+export async function createExpense(role: AppRole | null, input: CreateExpenseInput) {
+  if (!canAccessExpenses(role)) throw new Error("Expense access denied.");
+  const { error } = await supabase.rpc("record_business_expense", { payload: {
+    job_id: input.jobId || null,
+    expense_date: input.expenseDate,
+    category: input.category,
+    vendor: input.vendor,
+    description: input.description,
+    amount: input.amount,
+    payment_method: input.paymentMethod,
+    receipt_url: input.receiptUrl,
+    notes: input.notes,
+  }});
+  if (error) throwFinanceServiceError("Unable to save expense", error);
 }

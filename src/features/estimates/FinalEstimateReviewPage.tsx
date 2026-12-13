@@ -86,7 +86,6 @@ export default function FinalEstimateReviewPage({
 }) {
   const [pageState, setPageState] = useState<PageState>("loading");
   const [estimate, setEstimate] = useState<PublicFinalEstimateData | null>(null);
-  const [loadError, setLoadError] = useState("");
   const [decisionMode, setDecisionMode] = useState<DecisionMode>("accept");
   const [form, setForm] = useState<SubmitFinalEstimateDecisionInput>(getInitialForm());
   const [formError, setFormError] = useState("");
@@ -100,7 +99,10 @@ export default function FinalEstimateReviewPage({
     const loadEstimate = async () => {
       setPageState("loading");
       setEstimate(null);
-      setLoadError("");
+      if (!accessToken) {
+        setPageState("invalid");
+        return;
+      }
       setSubmitError("");
       setSubmitNotice("");
 
@@ -129,29 +131,21 @@ export default function FinalEstimateReviewPage({
         if (error instanceof FinalEstimateServiceError) {
           if (error.code === "INVALID") {
             setPageState("invalid");
-            setLoadError(error.message);
             return;
           }
 
           if (error.code === "EXPIRED") {
             setPageState("expired");
-            setLoadError(error.message);
             return;
           }
 
           if (error.code === "REVOKED") {
             setPageState("revoked");
-            setLoadError(error.message);
             return;
           }
         }
 
         setPageState("error");
-        setLoadError(
-          error instanceof Error
-            ? error.message
-            : "Unable to load this final estimate right now."
-        );
       }
     };
 
@@ -272,27 +266,19 @@ export default function FinalEstimateReviewPage({
     } catch (error) {
       if (error instanceof FinalEstimateServiceError && error.code === "EXPIRED") {
         setPageState("expired");
-        setLoadError(error.message);
       } else if (error instanceof FinalEstimateServiceError && error.code === "REVOKED") {
         setPageState("revoked");
-        setLoadError(error.message);
       } else if (error instanceof FinalEstimateServiceError && error.code === "INVALID") {
         setPageState("invalid");
-        setLoadError(error.message);
-      } else
-      if (error instanceof FinalEstimateServiceError && error.code === "ALREADY_DECIDED") {
+      } else if (error instanceof FinalEstimateServiceError && error.code === "ALREADY_DECIDED") {
         try {
           const refreshedEstimate = await getPublicFinalEstimate(accessToken);
           setEstimate(refreshedEstimate);
         } catch {
-          setSubmitError(error.message);
+          setSubmitError("A decision was already recorded. Reload to see the latest status.");
         }
       } else {
-        setSubmitError(
-          error instanceof Error
-            ? error.message
-            : "We could not submit your decision. Please try again."
-        );
+        setSubmitError("We could not confirm your decision. Reload to check its status before retrying.");
       }
     } finally {
       setIsSubmitting(false);
@@ -338,7 +324,7 @@ export default function FinalEstimateReviewPage({
       <div style={{ minHeight: "100vh", background: "linear-gradient(180deg, #F7F4EC 0%, #FBFBF8 100%)", padding: "48px 16px" }}>
         {renderStateCard(
           "Invalid Estimate Link",
-          loadError || "This final estimate link is invalid."
+          "This final estimate link is invalid."
         )}
       </div>
     );
@@ -349,7 +335,7 @@ export default function FinalEstimateReviewPage({
       <div style={{ minHeight: "100vh", background: "linear-gradient(180deg, #F7F4EC 0%, #FBFBF8 100%)", padding: "48px 16px" }}>
         {renderStateCard(
           "Estimate Link Expired",
-          loadError || "This final estimate link has expired. Please contact Southern Oak for an updated version."
+          "This final estimate link has expired. Please contact Southern Oak for an updated version."
         )}
       </div>
     );
@@ -360,7 +346,7 @@ export default function FinalEstimateReviewPage({
       <div style={{ minHeight: "100vh", background: "linear-gradient(180deg, #F7F4EC 0%, #FBFBF8 100%)", padding: "48px 16px" }}>
         {renderStateCard(
           "Estimate Link Revoked",
-          loadError || "This final estimate link has been revoked. Please contact Southern Oak for the latest estimate version."
+          "This final estimate link has been revoked. Please contact Southern Oak for the latest estimate version."
         )}
       </div>
     );
@@ -371,7 +357,7 @@ export default function FinalEstimateReviewPage({
       <div style={{ minHeight: "100vh", background: "linear-gradient(180deg, #F7F4EC 0%, #FBFBF8 100%)", padding: "48px 16px" }}>
         {renderStateCard(
           "Unable To Load Estimate",
-          loadError || "We could not load this final estimate right now. Please try again later."
+          "We could not load this final estimate right now. Please try again later."
         )}
       </div>
     );

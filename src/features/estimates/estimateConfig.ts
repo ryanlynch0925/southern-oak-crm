@@ -57,17 +57,18 @@ export const DP: EstimatePricing = {
 };
 
 export const TYPES: EstimateTypeOption[] = [
-  { id: "driveway", label: "Driveway", sqft: true },
-  { id: "patio", label: "Patio", sqft: true },
-  { id: "sidewalk", label: "Sidewalk", sqft: true },
-  { id: "slab", label: "General Slab", sqft: true },
-  { id: "stamped", label: "Stamped Concrete", sqft: true },
-  { id: "decorative", label: "Decorative Concrete", sqft: true },
-  { id: "repair", label: "Concrete Repair", sqft: false },
-  { id: "pole_barn", label: "Pole Barn Slab", sqft: true },
-  { id: "block", label: "Block Foundation", sqft: true },
-  { id: "columns", label: "Columns", sqft: false },
-  { id: "other", label: "Other / Not Sure", sqft: true },
+  { id: "driveway", jobType: "driveway", label: "Driveway", sqft: true },
+  { id: "patio", jobType: "patio", label: "Patio", sqft: true },
+  { id: "sidewalk", jobType: "sidewalk", label: "Sidewalk", sqft: true },
+  { id: "slab", jobType: "slab", label: "General Slab", sqft: true },
+  { id: "stamped", jobType: "flatwork", label: "Stamped Concrete", sqft: true },
+  { id: "decorative", jobType: "flatwork", label: "Decorative Concrete", sqft: true },
+  { id: "repair", jobType: "repair", label: "Concrete Repair", sqft: false },
+  { id: "pole_barn", jobType: "slab", label: "Pole Barn Slab", sqft: true },
+  { id: "block", jobType: "foundation", label: "Block Foundation", sqft: true },
+  { id: "columns", jobType: "other", label: "Columns", sqft: false },
+  { id: "asphalt", jobType: "asphalt", label: "Asphalt inquiry", sqft: true },
+  { id: "other", jobType: "other", label: "Other / Not Sure", sqft: true },
 ];
 
 export const getDecisionMeta = (decision: EstimateDecisionKey | null) =>
@@ -90,6 +91,4 @@ export const getInitialEstimateForm = (): EstimateForm => ({
   email: "",
   addr: "",
   city: "",
-  fileCount: 0,
-  fileNames: [],
 });

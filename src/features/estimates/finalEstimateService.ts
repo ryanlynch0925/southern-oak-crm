@@ -1,3 +1,4 @@
+import { reviewPath } from "./reviewRoute";
 import { supabase } from "../../lib/supabase";
 import type {
   FinalEstimateDraft,
@@ -211,6 +212,9 @@ function assertValidPublishResponse(record: Record<string, unknown> | null) {
 }
 
 function assertValidPublicSnapshot(record: Record<string, unknown> | null) {
+  if (record?.status === "revoked") {
+    throw new FinalEstimateServiceError("This final estimate link has been revoked.", "REVOKED");
+  }
   const status = normalizeStatus(typeof record?.status === "string" ? record.status : "");
   const decision = record?.decision;
   const totalAmount = toFiniteNumber(record?.total_amount);
@@ -339,21 +343,26 @@ export function buildFinalEstimateReviewUrl(accessToken: string) {
   const origin = typeof window !== "undefined"
     ? window.location.origin
     : "";
-  const basePath = import.meta.env.BASE_URL || "/";
-  const normalizedBasePath = basePath.endsWith("/")
-    ? basePath.slice(0, -1)
-    : basePath;
-
-  return `${origin}${normalizedBasePath}/estimate/review/${encodeURIComponent(accessToken)}`;
+  return `${origin}${reviewPath}#${encodeURIComponent(accessToken)}`;
 }
+
+export type FinalEstimatePricing =
+  | { source: "manual"; reason: string }
+  | { source: "calculation"; calculationId?: string };
 
 export async function publishFinalEstimate(
   estimateId: string,
-  draft: FinalEstimateDraft
+  draft: FinalEstimateDraft,
+  pricing: FinalEstimatePricing
 ): Promise<PublishFinalEstimateResult> {
   const { data, error } = await supabase.rpc("publish_final_estimate", {
     p_estimate_id: estimateId,
-    p_payload: normalizeDraftPayload(draft),
+    p_payload: {
+      ...normalizeDraftPayload(draft),
+      pricing_source: pricing.source,
+      ...(pricing.source === "manual" ? { manual_reason: pricing.reason.trim() }
+        : pricing.calculationId ? { calculation_id: pricing.calculationId } : {}),
+    },
   });
 
   if (error) {

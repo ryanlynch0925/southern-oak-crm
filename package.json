@@ -6,7 +6,19 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "build:staging": "vite build --mode staging",
+    "build:production": "vite build --mode release",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --test tests/security.test.mjs tests/deployment.test.mjs tests/intake.test.mjs tests/estimator.test.mjs",
+    "test:intake:sql": "node tests/intake-postgres.mjs",
+    "test:finance:sql": "node tests/intake-postgres.mjs --operations --finance",
+    "test:operations:ui": "node --test tests/operations-ui.mjs",
+    "test:finance:ui": "node --test tests/finance-ui.mjs",
+    "test:asphalt:sql": "node tests/intake-postgres.mjs --operations --finance --asphalt",
+    "test:asphalt:ui": "node --test tests/asphalt-ui.mjs",
+    "test:routes": "node tests/review-routes.mjs",
+    "verify": "npm test && npm run test:asphalt:sql && npm run test:operations:ui && npm run test:finance:ui && npm run test:asphalt:ui && npm run build && npm run test:routes && npm run typecheck"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.110.2",
@@ -18,6 +30,7 @@
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^6.0.2",
+    "playwright-core": "1.60.0",
     "typescript": "^5.6.3",
     "vite": "^8.0.16"
   }

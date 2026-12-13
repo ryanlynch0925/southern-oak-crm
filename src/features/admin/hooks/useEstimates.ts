@@ -73,7 +73,7 @@ export function useEstimates(enabled: boolean) {
     setTickets(previousTickets => mergeTicketIntoList(ticket, previousTickets));
   }, []);
 
-  const updateTicket = useCallback(async (updated: Ticket) => {
+  const updateTicket = useCallback(async (updated: Ticket, refreshOnly = false) => {
     const previous = tickets.find(ticket => sameTicket(ticket, updated)) || null;
 
     if (!enabled || !updated.databaseId) {
@@ -88,7 +88,7 @@ export function useEstimates(enabled: boolean) {
     const payload = buildEstimateUpdatePayload(updated, previous);
 
     try {
-      const savedEstimate = hasEstimateUpdatePayload(payload)
+      const savedEstimate = !refreshOnly && hasEstimateUpdatePayload(payload)
         ? await updateEstimate(updated.databaseId, payload)
         : await fetchEstimateById(updated.databaseId);
       const savedTicket = databaseEstimateToTicket(savedEstimate);

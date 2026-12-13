@@ -47,34 +47,6 @@ const ACTUAL_PROJECT_DETAILS_ERROR_PREFIXES: Record<string, ActualProjectDetails
   ACTUAL_PROJECT_DETAILS_VALIDATION: "VALIDATION",
 };
 
-interface DatabaseActualProjectDetailsRecord {
-  id: unknown;
-  estimate_id: unknown;
-  project_type: unknown;
-  measured_sections: unknown;
-  actual_thickness_in: unknown;
-  tear_out_required: unknown;
-  tear_out_quantity: unknown;
-  tear_out_unit: unknown;
-  grading_required: unknown;
-  grading_notes: unknown;
-  reinforcement_type: unknown;
-  reinforcement_notes: unknown;
-  finish_type: unknown;
-  finish_notes: unknown;
-  pump_required: unknown;
-  equipment_notes: unknown;
-  access_condition: unknown;
-  access_notes: unknown;
-  site_preparation_notes: unknown;
-  estimator_notes: unknown;
-  project_details: unknown;
-  created_at: unknown;
-  updated_at: unknown;
-  created_by: unknown;
-  updated_by: unknown;
-}
-
 export class ActualProjectDetailsServiceError extends Error {
   code: ActualProjectDetailsErrorCode;
 
@@ -211,7 +183,7 @@ function normalizeMeasuredSection(value: unknown): ActualProjectMeasuredSection 
 }
 
 function mapActualProjectDetailsRecord(
-  record: DatabaseActualProjectDetailsRecord
+  record: Record<string, unknown>
 ): ActualProjectDetails {
   const measuredSections = Array.isArray(record.measured_sections)
     ? record.measured_sections.map((section) => normalizeMeasuredSection(section))
@@ -327,7 +299,7 @@ export async function fetchEstimateActualProjectDetails(estimateId: string) {
     return null;
   }
 
-  return mapActualProjectDetailsRecord(data as DatabaseActualProjectDetailsRecord);
+  return mapActualProjectDetailsRecord(data);
 }
 
 export async function upsertEstimateActualProjectDetails(
@@ -343,11 +315,11 @@ export async function upsertEstimateActualProjectDetails(
     throw unwrapRpcError(error);
   }
 
-  if (!isRecord(data)) {
+  if (!isRecord(data) || typeof data.id !== "string" || data.estimate_id !== estimateId) {
     throw new ActualProjectDetailsServiceError(
       "The actual project details save response was incomplete."
     );
   }
 
-  return mapActualProjectDetailsRecord(data as DatabaseActualProjectDetailsRecord);
+  return mapActualProjectDetailsRecord(data);
 }

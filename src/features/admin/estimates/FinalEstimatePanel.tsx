@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
-import type { AppRole } from "../auth/roles";
+import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type Dispatch, type SetStateAction } from "react";
+import { canManagePricing, type AppRole } from "../auth/roles";
+import EstimatorPricing from "./EstimatorPricing";
+import MeasuredProjectForm from "./MeasuredProjectForm";
 import { Btn, Card, Modal } from "../shared/AdminPrimitives";
-import { B, INP } from "../shared/adminStyles";
+import { B, INP as baseInputStyle } from "../shared/adminStyles";
 import {
   buildFinalEstimateReviewUrl,
   FinalEstimateServiceError,
@@ -33,6 +35,8 @@ import {
   PAYMENT_TEMPLATE_SELECT_OPTIONS,
   SCHEDULING_TEMPLATE_SELECT_OPTIONS,
 } from "./finalEstimateTemplates";
+
+const INP: CSSProperties = { ...baseInputStyle, boxSizing: "border-box" };
 
 type DraftErrors = Partial<Record<keyof FinalEstimateDraft, string>>;
 
@@ -305,7 +309,14 @@ export default function FinalEstimatePanel({
   setTicket: Dispatch<SetStateAction<Ticket>>;
   onRefreshTicket: () => Promise<Ticket | null>;
 }) {
+  const totalInputId = useId();
   const [draftErrors, setDraftErrors] = useState<DraftErrors>({});
+  const [source, setSource] = useState<"" | "manual" | "calculation">("");
+  const [manualReason, setManualReason] = useState("");
+  const [hasUnsavedMeasurements, setHasUnsavedMeasurements] = useState(false);
+  const [pricingRevision, setPricingRevision] = useState(0);
+  const [calculationId, setCalculationId] = useState<string>();
+  useEffect(() => { setSource(""); setManualReason(""); setCalculationId(undefined); setHasUnsavedMeasurements(false); }, [ticket.databaseId, appRole]);
   const [publishError, setPublishError] = useState("");
   const [publishSuccess, setPublishSuccess] = useState("");
   const [copyFeedback, setCopyFeedback] = useState("");
@@ -323,7 +334,9 @@ export default function FinalEstimatePanel({
 
   const estimateIdentity = ticket.databaseId || ticket.id;
 
+  const asphalt = ticket.ptype.trim().toLowerCase() === "asphalt";
   const draft = sanitizeDraft(ticket.finalEstimateDraft || EMPTY_FINAL_ESTIMATE_DRAFT);
+  if (asphalt) draft.projectType = "Asphalt";
   const publications = ticket.finalEstimatePublications || [];
   const canRevoke = appRole === "owner" || appRole === "admin";
   const acceptedPublication = publications.find((publication) => (
@@ -673,7 +686,19 @@ export default function FinalEstimatePanel({
     }
   };
 
+  const clearCalculationSelection = () => {
+    if (source === "calculation") {
+      updateDraft("totalAmount", null);
+      setSource("");
+      setCalculationId(undefined);
+    }
+  };
+
   const openPublishConfirmation = () => {
+    if (hasUnsavedMeasurements) {
+      setPublishError("Save or discard your measurement changes before publishing.");
+      return;
+    }
     if (isAcceptedFinalEstimateLocked) {
       setPublishError("This final estimate has already been accepted and is locked. Revisions require a future controlled revision or change-order workflow.");
       setShowPublishConfirm(false);
@@ -691,10 +716,19 @@ export default function FinalEstimatePanel({
       return;
     }
 
+    if (!source || (source === "manual" && (!canManagePricing(appRole) || !manualReason.trim()))) {
+      setPublishError("Choose approved pricing or record owner or admin authorization for a manual quote.");
+      return;
+    }
     setShowPublishConfirm(true);
   };
 
   const confirmPublish = async () => {
+    if (hasUnsavedMeasurements) {
+      setPublishError("Save or discard your measurement changes before publishing.");
+      setShowPublishConfirm(false);
+      return;
+    }
     if (!ticket.databaseId) {
       setPublishError("This estimate is missing its database ID and cannot be published yet.");
       setShowPublishConfirm(false);
@@ -713,7 +747,9 @@ export default function FinalEstimatePanel({
     setCopyFeedback("");
 
     try {
-      const result = await publishFinalEstimate(ticket.databaseId, draft);
+      if (!source) return;
+      const result = await publishFinalEstimate(ticket.databaseId, draft,
+        source === "manual" ? { source, reason: manualReason } : { source, calculationId });
       const reviewLink = buildFinalEstimateReviewUrl(result.accessToken);
       setPublicationLinks((current) => ({
         ...current,
@@ -814,7 +850,7 @@ export default function FinalEstimatePanel({
             {isRefreshing ? "Refreshing..." : "Refresh"}
           </Btn>
           {!isAcceptedFinalEstimateLocked && (
-            <Btn sm v="green" onClick={openPublishConfirmation} disabled={isPublishing}>
+            <Btn sm v="green" onClick={openPublishConfirmation} disabled={isPublishing || hasUnsavedMeasurements}>
               <i className="ti ti-lock-check" style={{ marginRight: 5, fontSize: 12 }} aria-hidden="true" />
               Publish Final Estimate
             </Btn>
@@ -822,6 +858,41 @@ export default function FinalEstimatePanel({
         </div>
       </div>
 
+      {!isAcceptedFinalEstimateLocked && ticket.databaseId && appRole && appRole !== "field" && <>
+        <MeasuredProjectForm key={ticket.databaseId + appRole} id={ticket.databaseId} projectType={ticket.ptype}
+          disabled={showPublishConfirm || isPublishing}
+          onDirtyChange={setHasUnsavedMeasurements}
+          onSave={() => {
+            clearCalculationSelection();
+            setManualReason("");
+            setSource("");
+            setPricingRevision(value => value + 1);
+          }} />
+        {hasUnsavedMeasurements && <p role="status">Save or discard measurement changes before pricing, approval or publication.</p>}
+        {asphalt ? <p>Automatic asphalt pricing is unavailable. An owner or admin can authorize a manual quote.</p> : <EstimatorPricing key={ticket.databaseId + appRole + pricingRevision} id={ticket.databaseId} role={appRole}
+          disabled={hasUnsavedMeasurements || showPublishConfirm || isPublishing}
+          onPricingInvalidated={clearCalculationSelection}
+          useApproved={(price, id) => {
+            updateDraft("totalAmount", price);
+            setCalculationId(id);
+            setSource("calculation");
+          }} />}
+        <fieldset disabled={isPublishing || showPublishConfirm || hasUnsavedMeasurements}>
+          <legend>Publication pricing</legend>
+          <label>Pricing source <select value={source} onChange={e => {
+            setSource(e.target.value as typeof source);
+            setCalculationId(undefined);
+          }}>
+            <option value="">Choose source</option>
+            {!asphalt && <option value="calculation">Current approved calculation</option>}
+            {canManagePricing(appRole) && <option value="manual">Authorize manual quote</option>}
+          </select></label>
+          {source === "manual" && <label>Manual authorization reason
+            <textarea value={manualReason} maxLength={1000} onChange={e => setManualReason(e.target.value)} />
+          </label>}
+          {source === "calculation" && <p>The database checks approval, current measurements, pricing policy and total when you publish.</p>}
+        </fieldset>
+      </>}
       {(publishError || publishSuccess || copyFeedback || revokeError || templateFeedback) && (
         <div
           style={{
@@ -895,9 +966,10 @@ export default function FinalEstimatePanel({
         </div>
         <div>
           <label style={{ display: "block", fontSize: ".76rem", fontWeight: 700, color: B.dark, marginBottom: 4 }}>Project Type</label>
-          <input style={INP} value={displayDraft.projectType} readOnly={isAcceptedFinalEstimateLocked} onChange={(event) => updateDraft("projectType", event.target.value)} />
+          <input style={INP} value={displayDraft.projectType} readOnly={asphalt || isAcceptedFinalEstimateLocked} onChange={(event) => updateDraft("projectType", event.target.value)} />
         </div>
         <div style={{ gridColumn: "1 / -1" }}>
+          {!asphalt && <>
           <label style={{ display: "block", fontSize: ".72rem", fontWeight: 700, color: B.dark, marginBottom: 4 }}>Scope Template</label>
           <select
             style={{ ...INP, marginBottom: 4 }}
@@ -912,6 +984,7 @@ export default function FinalEstimatePanel({
           <div style={{ fontSize: ".7rem", color: B.gray, marginBottom: 8 }}>
             {FINAL_ESTIMATE_TEMPLATE_HELPER_TEXT}
           </div>
+          </>}
           <label style={{ display: "block", fontSize: ".76rem", fontWeight: 700, color: B.dark, marginBottom: 4 }}>Scope Description *</label>
           <textarea
             style={{ ...INP, minHeight: 110, resize: "vertical", borderColor: draftErrors.scopeDescription ? "#922B21" : B.border }}
@@ -922,11 +995,12 @@ export default function FinalEstimatePanel({
           {draftErrors.scopeDescription && <div style={{ marginTop: 5, fontSize: ".72rem", color: "#922B21" }}>{draftErrors.scopeDescription}</div>}
         </div>
         <div>
-          <label style={{ display: "block", fontSize: ".76rem", fontWeight: 700, color: B.dark, marginBottom: 4 }}>Final Total *</label>
+          <label htmlFor={totalInputId} style={{ display: "block", fontSize: ".76rem", fontWeight: 700, color: B.dark, marginBottom: 4 }}>Final Total *</label>
           <input
             type="number"
             min="0"
             step="0.01"
+            id={totalInputId}
             style={{ ...INP, borderColor: draftErrors.totalAmount ? "#922B21" : B.border }}
             value={displayDraft.totalAmount ?? ""}
             readOnly={isAcceptedFinalEstimateLocked}
@@ -1140,8 +1214,8 @@ export default function FinalEstimatePanel({
               <div style={{ fontSize: ".8rem", color: B.gray }}>Expiration Date: <span style={{ color: B.dark, fontWeight: 700 }}>{fmtDate(draft.expiresAt)}</span></div>
             </div>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 10 }}>
-              <Btn sm v="outline" onClick={() => setShowPublishConfirm(false)} disabled={isPublishing}>Cancel</Btn>
-              <Btn sm v="green" onClick={() => { void confirmPublish(); }} disabled={isPublishing}>
+              <Btn sm v="outline" onClick={() => setShowPublishConfirm(false)} disabled={isPublishing || hasUnsavedMeasurements}>Cancel</Btn>
+              <Btn sm v="green" onClick={() => { void confirmPublish(); }} disabled={isPublishing || hasUnsavedMeasurements}>
                 {isPublishing ? "Publishing..." : "Confirm Publish"}
               </Btn>
             </div>

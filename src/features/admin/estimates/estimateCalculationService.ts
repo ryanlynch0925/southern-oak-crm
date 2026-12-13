@@ -1,6 +1,9 @@
+import { canManagePricing, type AppRole } from "../auth/roles";
 import { supabase } from "../../../lib/supabase";
 import type {
   CalculateEstimatePricingInput,
+  EstimatePaymentMethod,
+  OfficePricingResult,
   EstimateCalculation,
   EstimateCalculationJson,
   EstimateCalculationJsonObject,
@@ -183,6 +186,12 @@ export class EstimateCalculationServiceError extends Error {
   }
 }
 
+function requirePricingAccess(role: AppRole | null) {
+  if (!canManagePricing(role)) {
+    throw new EstimateCalculationServiceError("Pricing access denied.", "FORBIDDEN");
+  }
+}
+
 function getErrorMessage(error: unknown) {
   if (error instanceof Error) {
     return error.message;
@@ -225,6 +234,11 @@ function unwrapRpcError(error: unknown) {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isCalculation(value: unknown): value is DatabaseEstimateCalculationRecord {
+  return isRecord(value) && typeof value.id === "string" && typeof value.estimate_id === "string"
+    && typeof value.final_customer_price === "number" && isRecord(value.input_snapshot);
 }
 
 function readString(value: unknown) {
@@ -439,10 +453,68 @@ function serializeCalculateEstimatePricingInput(input: CalculateEstimatePricingI
   };
 }
 
+export async function calculateOfficePricing(
+  role: AppRole | null,
+  estimateId: string,
+  paymentMethod: EstimatePaymentMethod
+): Promise<OfficePricingResult> {
+  if (role !== "office") {
+    throw new EstimateCalculationServiceError("Pricing access denied.", "FORBIDDEN");
+  }
+
+  const unavailable = new EstimateCalculationServiceError("Pricing unavailable. Request admin review.");
+  try {
+    const { data, error } = await supabase.rpc("calculate_estimate_pricing", {
+      p_estimate_id: estimateId,
+      p_payload: { payment_method: paymentMethod },
+    });
+
+    if (!error && isRecord(data) && (data.status === "complete" || data.status === "review_required")) {
+      const price = data.final_customer_price;
+      if (price === null || (typeof price === "number" && Number.isFinite(price) && price >= 0)) {
+        return { finalCustomerPrice: price === null ? null : Number(price), status: data.status };
+      }
+    }
+  } catch {
+    // Transport failures may contain raw server details.
+  }
+  throw unavailable;
+}
+
+export const approvedPricingMessages = {
+  missing_approval: "No approved price. Request owner or admin approval.",
+  stale_approval: "Approved pricing is stale. Request a new calculation and approval.",
+  review_required: "Pricing requires owner or admin review.",
+  unavailable: "Approved pricing is unavailable. Request owner or admin review.",
+  policy_uncleared: "Pricing policy has not cleared publication review.",
+} as const;
+
+export async function fetchApprovedOfficePrice(role: AppRole | null, estimateId: string):
+  Promise<{ status: "ready"; price: number } | { status: keyof typeof approvedPricingMessages }> {
+  if (role !== "office") throw new EstimateCalculationServiceError("Pricing access denied.", "FORBIDDEN");
+  try {
+    const { data, error } = await supabase.rpc("get_approved_estimate_price", { p_estimate_id: estimateId });
+    if (!error && isRecord(data)) {
+      const { status, final_customer_price: price } = data;
+      if (status === "ready" && typeof price === "number" && Number.isFinite(price) && price > 0) {
+        return { status, price };
+      }
+      if (typeof status === "string" && Object.prototype.hasOwnProperty.call(approvedPricingMessages, status)) {
+        return { status: status as keyof typeof approvedPricingMessages };
+      }
+    }
+  } catch {
+    // Surface a safe unavailable result for transport errors.
+  }
+  return { status: "unavailable" };
+}
+
 export async function calculateEstimatePricing(
+  role: AppRole | null,
   estimateId: string,
   input: CalculateEstimatePricingInput
 ) {
+  requirePricingAccess(role);
   const { data, error } = await supabase.rpc("calculate_estimate_pricing", {
     p_estimate_id: estimateId,
     p_payload: serializeCalculateEstimatePricingInput(input),
@@ -452,13 +524,13 @@ export async function calculateEstimatePricing(
     throw unwrapRpcError(error);
   }
 
-  if (!isRecord(data) || !isRecord(data.calculation)) {
+  if (!isRecord(data) || !isCalculation(data.calculation)) {
     throw new EstimateCalculationServiceError(
       "The estimate calculation response was incomplete."
     );
   }
 
-  const calculationRecord = data.calculation as DatabaseEstimateCalculationWithLineItemsRecord;
+  const calculationRecord: DatabaseEstimateCalculationWithLineItemsRecord = { ...data.calculation };
   const warnings = normalizeWarnings(data.warnings);
 
   calculationRecord.line_items = Array.isArray(data.line_items)
@@ -468,22 +540,26 @@ export async function calculateEstimatePricing(
   return mapEstimateCalculationWithLineItems(calculationRecord, warnings);
 }
 
-export async function approveEstimateCalculation(calculationId: string) {
+export async function approveEstimateCalculation(role: AppRole | null, calculationId: string, reason = "",
+  summary?: EstimateCustomerSummaryLineInput[]) {
+  requirePricingAccess(role);
   const { data, error } = await supabase.rpc("approve_estimate_calculation", {
     p_calculation_id: calculationId,
+    p_reason: reason.trim() || null,
+    p_customer_summary: summary?.map(serializeCustomerSummaryLine) ?? null,
   });
 
   if (error) {
     throw unwrapRpcError(error);
   }
 
-  if (!isRecord(data) || !isRecord(data.calculation)) {
+  if (!isRecord(data) || !isCalculation(data.calculation)) {
     throw new EstimateCalculationServiceError(
       "The estimate calculation approval response was incomplete."
     );
   }
 
-  const calculationRecord = data.calculation as DatabaseEstimateCalculationWithLineItemsRecord;
+  const calculationRecord: DatabaseEstimateCalculationWithLineItemsRecord = { ...data.calculation };
   calculationRecord.line_items = Array.isArray(data.line_items)
     ? data.line_items as DatabaseEstimateCalculationLineItemRecord[]
     : [];
@@ -491,7 +567,8 @@ export async function approveEstimateCalculation(calculationId: string) {
   return mapEstimateCalculationWithLineItems(calculationRecord);
 }
 
-export async function fetchEstimateCalculations(estimateId: string) {
+export async function fetchEstimateCalculations(role: AppRole | null, estimateId: string) {
+  requirePricingAccess(role);
   const { data, error } = await supabase
     .from("estimate_calculations")
     .select(ESTIMATE_CALCULATION_SELECT)
@@ -505,7 +582,8 @@ export async function fetchEstimateCalculations(estimateId: string) {
   return (data || []).map((record) => mapEstimateCalculation(record as DatabaseEstimateCalculationRecord));
 }
 
-export async function fetchEstimateCalculationById(calculationId: string) {
+export async function fetchEstimateCalculationById(role: AppRole | null, calculationId: string) {
+  requirePricingAccess(role);
   const { data, error } = await supabase
     .from("estimate_calculations")
     .select(ESTIMATE_CALCULATION_WITH_LINES_SELECT)
@@ -521,7 +599,8 @@ export async function fetchEstimateCalculationById(calculationId: string) {
   );
 }
 
-export async function fetchLatestApprovedEstimateCalculation(estimateId: string) {
+export async function fetchLatestApprovedEstimateCalculation(role: AppRole | null, estimateId: string) {
+  requirePricingAccess(role);
   const { data, error } = await supabase
     .from("estimate_calculations")
     .select(ESTIMATE_CALCULATION_WITH_LINES_SELECT)

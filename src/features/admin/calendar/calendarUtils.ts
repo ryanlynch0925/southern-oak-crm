@@ -123,6 +123,8 @@ export function toDatabaseBuilderStep(phaseKey: string | null | undefined) {
 
 export function databaseStatusToCalendarStatus(status: string | null | undefined): CalendarUiStatus {
   switch (status) {
+    case "unscheduled":
+      return "Ready to Schedule";
     case "scheduled":
       return "Scheduled";
     case "in_progress":
@@ -355,6 +357,7 @@ function buildBuilderPhase(row: DatabaseScheduleEventRow): ScheduleCalendarPhase
     scheduled_date: row.scheduled_date,
     scheduled_time: normalizeTimeValue(row.start_time),
     end_time: row.end_time ? row.end_time.slice(0, 5) : "",
+    updated_at: row.updated_at,
     crew_id: row.crew_id || "",
     work_order_number: row.work_order_number || "",
     day_capacity_used: getCountsTowardCrew(phaseKey, row.crew_id) ? 1 : 0,
@@ -405,8 +408,8 @@ function buildBuilderCalendarJob(rows: DatabaseScheduleEventRow[]): ScheduleCale
     estimated_duration: phases.length || 1,
     day_capacity_used: nextPhase?.day_capacity_used || 1,
     crew_id: nextPhase?.crew_id || firstRow.crew_id || "",
-    work_order_number: nextPhase?.work_order_number || "",
-    status: nextPhase?.status || databaseStatusToCalendarStatus(firstRow.status),
+    work_order_number: "",
+    status: databaseStatusToCalendarStatus(firstRow.job?.status),
     notes: firstRow.notes || firstRow.job?.notes || "",
     last_reschedule_reason: nextPhase?.last_reschedule_reason || "",
     last_rescheduled_at: nextPhase?.last_rescheduled_at || "",

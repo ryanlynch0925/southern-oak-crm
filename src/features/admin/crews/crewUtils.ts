@@ -127,7 +127,7 @@ export function buildBuilderEvents(job) {
       address: job.job_address,
       community: job.community,
       lot_number: job.lot_number,
-      work_order_number: job.work_order_number,
+      work_order_number: phase.work_order_number,
       date: phase.scheduled_date,
       time: phase.scheduled_time || "07:00",
       crew_id: phase.crew_id || "",

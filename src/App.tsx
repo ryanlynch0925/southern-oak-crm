@@ -9,6 +9,7 @@ import AdminLogin from "./features/auth/AdminLogin";
 import { canAccessEstimates, isAppRole, type AppRole } from "./features/admin/auth/roles";
 import { useEstimates } from "./features/admin/hooks/useEstimates";
 import EstimatePage from "./features/estimates/EstimatePage";
+import { reviewToken } from "./features/estimates/reviewRoute";
 import FinalEstimateReviewPage from "./features/estimates/FinalEstimateReviewPage";
 import type { Ticket } from "./features/tickets/ticketTypes";
 import { supabase } from "./lib/supabase";
@@ -19,27 +20,13 @@ import HomePage from "./pages/HomePage";
 import ServicesPage from "./pages/ServicesPage";
 import { B } from "./theme";
 
-function getFinalEstimateReviewToken(pathname: string) {
-  const basePath = import.meta.env.BASE_URL || "/";
-  const normalizedBasePath = basePath.endsWith("/")
-    ? basePath.slice(0, -1)
-    : basePath;
-  const routePrefix = `${normalizedBasePath}/estimate/review/`.replace(/\/{2,}/g, "/");
-
-  if (!pathname.startsWith(routePrefix)) {
-    return "";
-  }
-
-  return decodeURIComponent(pathname.slice(routePrefix.length)).trim();
-}
-
 export default function App() {
   const [page, setPage] = useState<PublicPage>("home");
   const [adminMode, setAdminMode] = useState(false);
   const [publicEstimateReviewToken, setPublicEstimateReviewToken] = useState(() => (
     typeof window !== "undefined"
-      ? getFinalEstimateReviewToken(window.location.pathname)
-      : ""
+      ? reviewToken(window.location)
+      : null
   ));
 
   const [session, setSession] = useState<Session | null>(null);
@@ -168,15 +155,17 @@ export default function App() {
 
     const syncRoute = () => {
       setPublicEstimateReviewToken(
-        getFinalEstimateReviewToken(window.location.pathname)
+        reviewToken(window.location)
       );
     };
 
     syncRoute();
     window.addEventListener("popstate", syncRoute);
+    window.addEventListener("hashchange", syncRoute);
 
     return () => {
       window.removeEventListener("popstate", syncRoute);
+      window.removeEventListener("hashchange", syncRoute);
     };
   }, []);
 
@@ -184,8 +173,8 @@ export default function App() {
     addTicket(ticket);
   };
 
-  const handleTicketUpdate = async (updated: Ticket) => {
-    return updateTicket(updated);
+  const handleTicketUpdate = async (updated: Ticket, refreshOnly = false) => {
+    return updateTicket(updated, refreshOnly);
   };
 
   const handleLogout = async () => {
@@ -204,9 +193,9 @@ export default function App() {
     setRoleError("");
   };
 
-  if (publicEstimateReviewToken) {
+  if (publicEstimateReviewToken !== null) {
     return (
-      <FinalEstimateReviewPage accessToken={publicEstimateReviewToken} />
+      <FinalEstimateReviewPage key={publicEstimateReviewToken} accessToken={publicEstimateReviewToken} />
     );
   }
 

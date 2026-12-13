@@ -1,55 +1,95 @@
-name: Deploy Southern Oak to GitHub Pages
+name: Verify and release Southern Oak
 
 on:
+  pull_request:
   push:
-    branches: ["main"]
   workflow_dispatch:
+    inputs:
+      release_sha:
+        description: "Full reviewed main commit SHA for production"
+        required: true
+        type: string
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
-
-concurrency:
-  group: "pages"
-  cancel-in-progress: false
 
 jobs:
-  build:
+  verify:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 15
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Node
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
         with:
-          node-version: 22
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+          cache: npm
+      - run: npm ci
+      - name: Verify with isolated fixtures
+        env:
+          VITE_SUPABASE_URL: http://127.0.0.1:54321
+          VITE_SUPABASE_PUBLISHABLE_KEY: sb_publishable_synthetic_build_only_000000
+        run: npm run verify
 
-      - name: Install dependencies
-        run: npm install
-
-      - name: Build site
-        run: npm run build
-
-      - name: Configure GitHub Pages
-        uses: actions/configure-pages@v5
-
-      - name: Upload built site
-        uses: actions/upload-pages-artifact@v3
+  production-build:
+    needs: verify
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'ryanlynch0925/southern-oak-crm' &&
+      inputs.release_sha == github.sha &&
+      vars.APPROVED_RELEASE_SHA == github.sha
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production-build
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check exact candidate
+        env:
+          REQUESTED: ${{ inputs.release_sha }}
+          APPROVED: ${{ vars.APPROVED_RELEASE_SHA }}
+        run: |
+          test "$REQUESTED" = "$GITHUB_SHA"
+          test "$APPROVED" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+          cache: npm
+      - run: npm ci
+      - name: Build approved Pages artifact
+        env:
+          APP_BASE_PATH: ${{ vars.APP_BASE_PATH }}
+          STAGING_SUPABASE_URL: ${{ vars.STAGING_SUPABASE_URL }}
+          PRODUCTION_SUPABASE_URL: ${{ vars.PRODUCTION_SUPABASE_URL }}
+          VITE_SUPABASE_URL: ${{ vars.PRODUCTION_SUPABASE_URL }}
+          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+        run: npm run build:production
+      - uses: actions/upload-pages-artifact@v3
         with:
           path: ./dist
+          retention-days: 1
 
   deploy:
+    needs: production-build
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.APPROVED_RELEASE_SHA == github.sha
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
-
     runs-on: ubuntu-latest
-    needs: build
-
+    timeout-minutes: 10
     steps:
-      - name: Deploy to GitHub Pages
+      - name: Reject a superseded main commit
+        run: test "$(git ls-remote --exit-code "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+      - uses: actions/deploy-pages@v4
         id: deployment
-        uses: actions/deploy-pages@v4

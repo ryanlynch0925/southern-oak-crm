@@ -1,11 +1,9 @@
 ﻿import { useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
 import {
-  financeJobs,
-  lowMarginJobs,
-} from "./data/financeData";
-import {
   createExpense,
   createPayment,
+  prepareInvoiceDrafts,
+  reversePayment,
   EXPENSE_CATEGORY_VALUES,
   fetchFinanceExpensesSnapshot,
   fetchFinanceOverviewSummary,
@@ -18,9 +16,10 @@ import {
   type FinancePaymentRecord,
   type FinanceReceivableRecord,
   type FinanceRevenueRecord,
+  type PreparedInvoiceDraft,
 } from "./features/admin/services/financeService";
-import type { AppRole } from "./features/admin/auth/roles";
-import type { FrontendJob, FrontendJobPhase } from "./features/admin/jobs/jobUtils";
+import { canAccessExpenses, canAccessFinance, type AppRole } from "./features/admin/auth/roles";
+import type { FrontendJob } from "./features/admin/jobs/jobUtils";
 
 const CARD = {
   background: "var(--admin-card-bg)",
@@ -35,9 +34,6 @@ const PAYMENT_METHODS = ["Cash", "Check", "ACH", "Card", "Other"];
 const EXPENSE_EMPTY_VALUE = "-";
 const LEGACY_FINANCE_PAYMENTS_STORAGE_KEY = "southernOakFinancePayments";
 const LEGACY_FINANCE_RECEIVABLES_STORAGE_KEY = "southernOakFinanceReceivables";
-const OVERVIEW_FILTER_HELPER_TEXT = "Overview currently shows all-time totals";
-const REVENUE_FILTER_HELPER_TEXT = "Revenue currently shows all-time invoice records. Global finance filters are not connected to this view yet.";
-const EXPENSE_FILTER_HELPER_TEXT = "Expenses currently shows all-time records. Global finance filters are not connected to this view yet.";
 const EXPENSE_CATEGORY_LABELS: Record<ExpenseCategory, string> = {
   material: "Material",
   labor: "Labor",
@@ -52,10 +48,12 @@ const EXPENSE_CATEGORY_LABELS: Record<ExpenseCategory, string> = {
   other: "Other",
 };
 
-const fmtMoney = (value: number) => `$${value.toLocaleString()}`;
+const currency = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+const fmtMoney = (value: number) => currency.format(value);
 const fmtDate = (value: string) => new Date(`${value}T12:00:00`).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
-const pct = (value: number) => `${(value * 100).toFixed(1)}%`;
-const todayIso = () => new Date().toISOString().slice(0, 10);
+const todayIso = () => new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit",
+}).format(new Date());
 
 function getLocalDateAtNoon(value: string) {
   const [year, month, day] = value.split("-").map(Number);
@@ -63,17 +61,21 @@ function getLocalDateAtNoon(value: string) {
 }
 
 function getTodayLocalDateAtNoon() {
-  const now = new Date();
-  return new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12, 0, 0, 0);
+  return getLocalDateAtNoon(todayIso());
 }
 
 function isClosedReceivableStatus(status: string | null | undefined) {
   const normalizedStatus = String(status || "").trim().toLowerCase();
   return normalizedStatus === "paid"
+    || normalizedStatus === "draft"
     || normalizedStatus === "cancelled"
     || normalizedStatus === "canceled"
     || normalizedStatus === "voided"
     || normalizedStatus === "void";
+}
+
+function isOpenReceivable(row: FinanceReceivableRecord) {
+  return row.balanceDue > 0 && !isClosedReceivableStatus(row.status);
 }
 
 function isPastDue(dueDate: string | null | undefined, balanceDue: number, status?: string | null) {
@@ -90,6 +92,7 @@ function computeDaysOverdue(dueDate: string | null | undefined, balanceDue: numb
 
 function getInitialPaymentDraft(selectedKey = "") {
   return {
+    requestId: crypto.randomUUID(),
     receivableKey: selectedKey,
     invoiceProject: "",
     amount: "",
@@ -100,14 +103,13 @@ function getInitialPaymentDraft(selectedKey = "") {
   };
 }
 
+type PaymentDraft = ReturnType<typeof getInitialPaymentDraft>;
+type ReceivableOption = FinanceReceivableRecord & { key: string; label: string };
+
 function getOverdueWarningText(overdueCount: number) {
   if (overdueCount === 0) return "No receivables past due";
   if (overdueCount === 1) return "1 receivable past due";
   return `${overdueCount} receivables past due`;
-}
-
-function isExpenseRole(role: AppRole | null | undefined) {
-  return role === "owner" || role === "admin";
 }
 
 function getExpenseCategoryLabel(category: ExpenseCategory | string) {
@@ -163,14 +165,14 @@ function formatPaymentMethodDisplay(value: string | null | undefined) {
     .join(" ");
 }
 
-function isValidExpenseAmount(value: string) {
+function isValidMoneyAmount(value: string) {
   const trimmed = value.trim();
   if (!/^\d+(\.\d{1,2})?$/.test(trimmed)) {
     return false;
   }
 
   const numeric = Number(trimmed);
-  return Number.isFinite(numeric) && numeric > 0;
+  return Number.isFinite(numeric) && numeric > 0 && numeric < 10000000000;
 }
 
 function getExpenseAmountError(value: string) {
@@ -178,25 +180,20 @@ function getExpenseAmountError(value: string) {
     return "Enter an expense amount.";
   }
 
-  if (!isValidExpenseAmount(value)) {
+  if (!isValidMoneyAmount(value)) {
     return "Enter a positive amount with up to two decimals. Exponents and + / - values are not allowed.";
   }
 
   return "";
 }
 
-function getNextActiveBuilderPhase(phases: FrontendJobPhase[]) {
-  return phases.find((phase) => !["Completed", "Cancelled"].includes(phase.status)) || phases[0] || null;
-}
-
 function formatExpenseJobOption(job: FrontendJob) {
   if (job.schedule_type === "builder_slab") {
-    const nextPhase = getNextActiveBuilderPhase(job.phases);
     return [
       job.builder_name || job.name,
       job.community ? `Community ${job.community}` : "",
       job.lot_number ? `Lot ${job.lot_number}` : "",
-      nextPhase?.phase_label ? `Current phase: ${nextPhase.phase_label}` : job.name,
+
     ].filter(Boolean).join(" / ");
   }
 
@@ -216,10 +213,9 @@ function getExpenseJobDisplay(job: FrontendJob | null | undefined) {
   }
 
   if (job.schedule_type === "builder_slab") {
-    const nextPhase = getNextActiveBuilderPhase(job.phases);
     return {
       title: [job.builder_name || job.name, job.community || "", job.lot_number ? `Lot ${job.lot_number}` : ""].filter(Boolean).join(" / "),
-      subtitle: nextPhase?.phase_label ? `Current phase: ${nextPhase.phase_label}` : (job.name || "Builder lot / job"),
+      subtitle: "Builder lot",
     };
   }
 
@@ -231,10 +227,10 @@ function getExpenseJobDisplay(job: FrontendJob | null | undefined) {
 
 function hasOverviewSummaryData(summary: FinanceOverviewSummary | null) {
   if (!summary) return false;
-  return summary.totalRevenue > 0
+  return summary.billedTotal > 0 || summary.totalRevenue > 0
     || summary.unpaidBalance > 0
-    || summary.totalExpenses > 0
-    || summary.netProfit !== 0;
+    || (summary.totalExpenses != null && summary.totalExpenses > 0)
+    || (summary.cashLessExpenses != null && summary.cashLessExpenses !== 0);
 }
 
 function SectionCard({
@@ -329,21 +325,19 @@ function PaymentSummaryCards({
   receivablesData: FinanceReceivableRecord[];
   paymentsData: FinancePaymentRecord[];
 }) {
-  const outstandingBalance = receivablesData.reduce((sum, row) => sum + Number(row.balanceDue || 0), 0);
-  const openInvoices = receivablesData.filter(row => Number(row.balanceDue || 0) > 0).length;
-  const pastDueCount = receivablesData.filter(row => isPastDue(row.dueDate, Number(row.balanceDue || 0), row.status)).length;
-  const currentMonth = todayIso().slice(0, 7);
-  const collectedThisMonth = paymentsData
-    .filter(row => String(row.date || "").slice(0, 7) === currentMonth)
-    .reduce((sum, row) => sum + Number(row.amount || 0), 0);
+  const openInvoices = receivablesData.filter(isOpenReceivable);
+  const outstandingBalance = openInvoices.reduce((sum, row) => sum + row.balanceDue, 0);
+  const pastDueCount = openInvoices.filter(row => isPastDue(row.dueDate, row.balanceDue, row.status)).length;
+  const collectedPayments = paymentsData.filter(row => !row.reversedAt);
+  const collected = collectedPayments.reduce((sum, row) => sum + row.amount, 0);
 
   return (
     <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(180px,1fr))", gap: 14 }}>
       {[
-        { label: "Outstanding Balance", value: fmtMoney(outstandingBalance), subtitle: `${openInvoices} open invoices` },
-        { label: "Collected This Month", value: fmtMoney(collectedThisMonth), subtitle: `${paymentsData.filter(row => String(row.date || "").slice(0, 7) === currentMonth).length} payments recorded` },
+        { label: "Outstanding Balance", value: fmtMoney(outstandingBalance), subtitle: `${openInvoices.length} open invoices` },
+        { label: "Cash Collected", value: fmtMoney(collected), subtitle: `${collectedPayments.length} active payment entries` },
         { label: "Past Due", value: String(pastDueCount), subtitle: "Invoices needing follow-up" },
-        { label: "Open Invoices", value: String(openInvoices), subtitle: "Current balances due" },
+        { label: "Open Invoices", value: String(openInvoices.length), subtitle: "Current balances due" },
       ].map(card => (
         <div key={card.label} className="finance-kpi-card">
           <div className="finance-kpi-label">{card.label}</div>
@@ -359,26 +353,28 @@ function AddPaymentModal({
   receivableOptions,
   draft,
   errors,
+  saving,
   onChange,
   onClose,
   onSave,
 }: {
-  receivableOptions: any[];
-  draft: any;
+  receivableOptions: ReceivableOption[];
+  draft: PaymentDraft;
   errors: string[];
+  saving: boolean;
   onChange: (field: string, value: string) => void;
   onClose: () => void;
   onSave: () => void;
 }) {
   const selected = receivableOptions.find(option => option.key === draft.receivableKey);
-  const enteredAmount = Number(draft.amount || 0);
-  const saveDisabled = !selected || !draft.amount || enteredAmount <= 0 || !draft.date;
+  const validAmount = isValidMoneyAmount(draft.amount);
+  const saveDisabled = saving || !selected || !validAmount || !isValidDateInput(draft.date);
   const validationMessages = errors.length > 0
     ? errors
     : [
         !draft.receivableKey ? "Select a customer/job." : "",
         !draft.amount ? "Enter a payment amount." : "",
-        draft.amount && enteredAmount <= 0 ? "Payment amount must be greater than 0." : "",
+        draft.amount && !validAmount ? "Enter a positive amount with up to two decimal places." : "",
         !draft.date ? "Enter a payment date." : "",
       ].filter(Boolean);
 
@@ -388,15 +384,15 @@ function AddPaymentModal({
         <div className="finance-modal-header">
           <div>
             <div className="finance-modal-title">Add Payment</div>
-            <div className="finance-modal-subtitle">Record a customer payment against an existing job or invoice.</div>
+            <div className="finance-modal-subtitle">Record a payment already received against an issued invoice.</div>
           </div>
           <button className="finance-modal-close" onClick={onClose} aria-label="Close add payment modal">x</button>
         </div>
         <div className="finance-modal-body">
           <div className="finance-payment-form-grid">
             <div className="finance-payment-field finance-payment-field--full">
-              <label style={labelStyle}>Customer / Job</label>
-              <select value={draft.receivableKey} onChange={e => onChange("receivableKey", e.target.value)} className="finance-select">
+              <label style={labelStyle} htmlFor="payment-invoice">Customer / Job</label>
+              <select id="payment-invoice" value={draft.receivableKey} onChange={e => onChange("receivableKey", e.target.value)} className="finance-select">
                 <option value="">Select a customer/job</option>
                 {receivableOptions.map(option => (
                   <option key={option.key} value={option.key}>{option.label}</option>
@@ -408,8 +404,8 @@ function AddPaymentModal({
               <input value={draft.invoiceProject} readOnly className="finance-payment-input" />
             </div>
             <div className="finance-payment-field">
-              <label style={labelStyle}>Payment Amount</label>
-              <input type="number" min="0" step="0.01" value={draft.amount} onChange={e => onChange("amount", e.target.value)} className="finance-payment-input" />
+              <label style={labelStyle} htmlFor="payment-amount">Payment Amount</label>
+              <input id="payment-amount" type="text" inputMode="decimal" value={draft.amount} onChange={e => onChange("amount", e.target.value)} className="finance-payment-input" />
             </div>
             <div className="finance-payment-field">
               <label style={labelStyle}>Payment Date</label>
@@ -440,7 +436,7 @@ function AddPaymentModal({
               Cancel
             </button>
             <button className="oak-button oak-button--primary" style={{ minHeight: 42, padding: "8px 14px", borderRadius: 10, fontWeight: 700, cursor: saveDisabled ? "not-allowed" : "pointer", fontFamily: "inherit", border: "none", opacity: saveDisabled ? 0.6 : 1 }} onClick={onSave} disabled={saveDisabled}>
-              Save Payment
+              {saving ? "Saving..." : "Save Payment"}
             </button>
           </div>
         </div>
@@ -759,95 +755,15 @@ function FinanceHeaderCard({
   canViewExpenses: boolean;
   onFinanceViewChange: (value: string) => void;
 }) {
-  const [dateRange, setDateRange] = useState("May 1 - May 31, 2026");
-  const [jobType, setJobType] = useState("All Job Types");
-  const [customerType, setCustomerType] = useState("All Customers");
-  const [status, setStatus] = useState("All Statuses");
-  const filtersDisabledReason = financeView === "overview"
-    ? OVERVIEW_FILTER_HELPER_TEXT
-    : financeView === "revenue"
-      ? REVENUE_FILTER_HELPER_TEXT
-    : financeView === "expenses"
-      ? EXPENSE_FILTER_HELPER_TEXT
-      : "";
-
   return (
     <div style={CARD}>
       <div style={{ display: "flex", justifyContent: "space-between", gap: 16, alignItems: "flex-start", flexWrap: "wrap", marginBottom: 16 }}>
         <div>
           <div style={{ fontSize: "1.12rem", fontWeight: 800, color: "var(--admin-text)" }}>Finance Dashboard</div>
-          <div style={{ fontSize: ".82rem", color: "var(--admin-muted)", marginTop: 4 }}>Track revenue, profitability, payments, and expenses across your business.</div>
+          <div style={{ fontSize: ".82rem", color: "var(--admin-muted)", marginTop: 4 }}>{canViewExpenses ? "All-time invoices, receipts and recorded expenses." : "All-time invoices, receipts and receivables."}</div>
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-          <div className="finance-warning-note">{overdueWarningText}</div>
-          <button className="oak-button oak-button--primary" style={{ minHeight: 44, padding: "10px 14px", border: "none", borderRadius: 10, fontWeight: 700, cursor: "pointer", fontFamily: "inherit" }}>
-            <i className="ti ti-download" style={{ marginRight: 6 }} aria-hidden="true" />
-            Export
-          </button>
-        </div>
+        <div className="finance-warning-note">{overdueWarningText}</div>
       </div>
-
-      <div className="finance-filter-grid">
-        <div>
-          <label style={labelStyle}>Date Range</label>
-          <select
-            value={dateRange}
-            onChange={e => setDateRange(e.target.value)}
-            className="finance-select"
-            disabled={!!filtersDisabledReason}
-            title={filtersDisabledReason || undefined}
-          >
-            <option>May 1 - May 31, 2026</option>
-            <option>Apr 1 - Apr 30, 2026</option>
-            <option>Year to Date</option>
-          </select>
-        </div>
-        <div>
-          <label style={labelStyle}>Job Type</label>
-          <select
-            value={jobType}
-            onChange={e => setJobType(e.target.value)}
-            className="finance-select"
-            disabled={!!filtersDisabledReason}
-            title={filtersDisabledReason || undefined}
-          >
-            <option>All Job Types</option>
-            <option>Driveways</option>
-            <option>Patios</option>
-            <option>Slabs</option>
-          </select>
-        </div>
-        <div>
-          <label style={labelStyle}>Customer Type</label>
-          <select
-            value={customerType}
-            onChange={e => setCustomerType(e.target.value)}
-            className="finance-select"
-            disabled={!!filtersDisabledReason}
-            title={filtersDisabledReason || undefined}
-          >
-            <option>All Customers</option>
-            <option>Residential</option>
-            <option>Builder</option>
-          </select>
-        </div>
-        <div>
-          <label style={labelStyle}>Status</label>
-          <select
-            value={status}
-            onChange={e => setStatus(e.target.value)}
-            className="finance-select"
-            disabled={!!filtersDisabledReason}
-            title={filtersDisabledReason || undefined}
-          >
-            <option>All Statuses</option>
-            <option>Past Due</option>
-            <option>Due Soon</option>
-            <option>Completed</option>
-          </select>
-        </div>
-      </div>
-      {!!filtersDisabledReason && <div style={{ marginTop: 10, fontSize: ".78rem", color: "var(--admin-muted)" }}>{filtersDisabledReason}</div>}
 
       <div className="finance-tab-row">
         {[
@@ -883,12 +799,13 @@ function OverviewKpiGrid({
   canViewExpenses: boolean;
 }) {
   const overviewKpis = [
-    { id: "collected-revenue", label: "Collected Revenue", subtitle: "Payments received", value: summary.totalRevenue, icon: "ti-credit-card-pay" },
+    { id: "invoiced", label: "Billed Amount", subtitle: "Issued invoices", value: summary.billedTotal, icon: "ti-file-invoice" },
+    { id: "collected-revenue", label: "Cash Collected", subtitle: "Recorded receipts after reversals", value: summary.totalRevenue, icon: "ti-credit-card-pay" },
     { id: "outstanding-receivables", label: "Outstanding Receivables", subtitle: "Open invoice balances", value: summary.unpaidBalance, icon: "ti-alert-circle" },
-    ...(canViewExpenses
+    ...(canViewExpenses && summary.totalExpenses != null && summary.cashLessExpenses != null
       ? [
           { id: "total-expenses", label: "Total Expenses", subtitle: "Recorded business expenses", value: summary.totalExpenses, icon: "ti-receipt-2" },
-          { id: "net-profit", label: "Net Profit", subtitle: "Collected revenue minus expenses", value: summary.netProfit, icon: "ti-chart-bar" },
+          { id: "net-profit", label: "Cash Less Recorded Expenses", subtitle: "Collected receipts less recorded expenses", value: summary.cashLessExpenses, icon: "ti-chart-bar" },
         ]
       : []),
   ];
@@ -907,39 +824,6 @@ function OverviewKpiGrid({
           <div className="finance-kpi-subtitle">{item.subtitle}</div>
         </div>
       ))}
-    </div>
-  );
-}
-
-function OverviewPlaceholderCard({
-  title,
-  subtitle,
-}: {
-  title: string;
-  subtitle: string;
-}) {
-  return (
-    <SectionCard
-      title={title}
-      subtitle={subtitle}
-      className="finance-snapshot-card"
-      footer={<div className="finance-card-link">Live breakdown coming next</div>}
-    >
-      <FinanceEmptyState message="This section is still placeholder-only until the next finance phase." />
-    </SectionCard>
-  );
-}
-
-function NeedsAttentionSection() {
-  return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-      <div>
-        <div style={{ fontSize: "1.02rem", fontWeight: 800, color: "var(--admin-text)" }}>Needs Attention</div>
-        <div style={{ fontSize: ".8rem", color: "var(--admin-muted)", marginTop: 2 }}>Live breakdown coming next</div>
-      </div>
-      <SectionCard title="Needs Attention" subtitle="This panel will switch to live finance alerts in a later phase.">
-        <FinanceEmptyState message="Live breakdown coming next." />
-      </SectionCard>
     </div>
   );
 }
@@ -1034,29 +918,6 @@ function buildRevenueDisplayRecord(
   };
 }
 
-function RevenueSummaryCards({ revenueItems }: { revenueItems: FinanceRevenueRecord[] }) {
-  const totalInvoiced = revenueItems.reduce((sum, row) => sum + Number(row.totalAmount || 0), 0);
-  const totalCollected = revenueItems.reduce((sum, row) => sum + Number(row.amountPaid || 0), 0);
-  const outstandingBalance = revenueItems.reduce((sum, row) => sum + Number(row.balanceDue || 0), 0);
-
-  return (
-    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(180px,1fr))", gap: 14 }}>
-      {[
-        { label: "Total Invoiced", value: fmtMoney(totalInvoiced), subtitle: "Original invoice amounts" },
-        { label: "Total Collected", value: fmtMoney(totalCollected), subtitle: "Payments applied to loaded invoices" },
-        { label: "Outstanding Balance", value: fmtMoney(outstandingBalance), subtitle: "Remaining receivable balance" },
-        { label: "Invoice Count", value: String(revenueItems.length), subtitle: "Loaded invoice rows" },
-      ].map((card) => (
-        <div key={card.label} className="finance-kpi-card">
-          <div className="finance-kpi-label">{card.label}</div>
-          <div className="finance-kpi-value" style={{ marginTop: 10 }}>{card.value}</div>
-          <div className="finance-kpi-subtitle">{card.subtitle}</div>
-        </div>
-      ))}
-    </div>
-  );
-}
-
 function RevenueItemsList({
   revenueItems,
   jobsById,
@@ -1085,7 +946,7 @@ function RevenueItemsList({
           }}
         >
           {[
-            { label: "Invoice Date", value: fmtDate(item.invoiceDate) },
+            { label: item.statusLabel === "Draft" ? "Draft Date" : "Invoice Date", value: fmtDate(item.invoiceDate) },
             { label: "Invoice Number", value: item.invoiceNumber || EXPENSE_EMPTY_VALUE },
             { label: "Customer / Job", value: item.customerJob },
             {
@@ -1095,7 +956,7 @@ function RevenueItemsList({
             },
             { label: "Original Amount", value: fmtMoney(item.totalAmount) },
             { label: "Amount Paid", value: fmtMoney(item.amountPaid) },
-            { label: "Balance Due", value: fmtMoney(item.balanceDue) },
+            { label: "Balance Due", value: ["Draft", "Cancelled"].includes(item.statusLabel) ? "-" : fmtMoney(item.balanceDue) },
             {
               label: "Due Date",
               value: item.dueDate ? fmtDate(item.dueDate) : EXPENSE_EMPTY_VALUE,
@@ -1159,7 +1020,6 @@ function RevenueView({
           <div style={{ fontSize: "1.02rem", fontWeight: 800, color: "var(--admin-text)" }}>Revenue & Receivables</div>
           <div style={{ fontSize: ".8rem", color: "var(--admin-muted)", marginTop: 2 }}>All-time invoice records backed by live Supabase invoice and payment data.</div>
         </div>
-        {!isLoading && !loadError && <RevenueSummaryCards revenueItems={revenueItems} />}
       </div>
 
       {isLoading ? (
@@ -1198,6 +1058,7 @@ function PaymentsView({
   loadError,
   onRetry,
   onOpenPaymentModal,
+  onReversePayment,
 }: {
   receivablesData: FinanceReceivableRecord[];
   paymentsData: FinancePaymentRecord[];
@@ -1205,6 +1066,7 @@ function PaymentsView({
   loadError: string | null;
   onRetry: () => void;
   onOpenPaymentModal: (receivableKey?: string) => void;
+  onReversePayment: (payment: FinancePaymentRecord) => void;
 }) {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -1240,13 +1102,13 @@ function PaymentsView({
         </SectionCard>
       ) : (
         <>
-          <SectionCard title="Accounts Receivable" subtitle="Open balances and due dates">
-            {receivablesData.length === 0 ? (
-              <FinanceEmptyState message="No invoices found." />
+          <SectionCard title="Accounts Receivable" subtitle="Outstanding issued invoices and due dates">
+            {!receivablesData.some(isOpenReceivable) ? (
+              <FinanceEmptyState message="No outstanding invoices." />
             ) : (
               <FinanceTable
-                columns={["Customer", "Job / Project", "Final Price", "Paid", "Balance Due", "Due Date", "Status", "Days Overdue", "Action"]}
-                rows={receivablesData}
+                columns={["Customer", "Job / Project", "Invoice Total", "Paid", "Balance Due", "Due Date", "Status", "Days Overdue", "Action"]}
+                rows={receivablesData.filter(isOpenReceivable)}
                 renderRow={row => {
                   const badge = statusBadge(row.status);
                   const daysOverdue = computeDaysOverdue(row.dueDate, row.balanceDue, row.status);
@@ -1263,13 +1125,9 @@ function PaymentsView({
                       </td>
                       <td style={{ padding: "12px" }}>{daysOverdue ?? "-"}</td>
                       <td style={{ padding: "12px" }}>
-                        {row.balanceDue > 0 ? (
-                          <button className="oak-button oak-button--outline" style={{ minHeight: 34, padding: "6px 10px", borderRadius: 10, fontWeight: 700, cursor: "pointer", fontFamily: "inherit" }} onClick={() => onOpenPaymentModal(row.invoiceId)}>
-                            Record Payment
-                          </button>
-                        ) : (
-                          <span style={{ color: "var(--admin-muted)", fontSize: ".76rem" }}>Closed</span>
-                        )}
+                        <button className="oak-button oak-button--outline" style={{ minHeight: 34, padding: "6px 10px", borderRadius: 10, fontWeight: 700, cursor: "pointer", fontFamily: "inherit" }} onClick={() => onOpenPaymentModal(row.invoiceId)}>
+                          Record Payment
+                        </button>
                       </td>
                     </tr>
                   );
@@ -1278,22 +1136,25 @@ function PaymentsView({
             )}
           </SectionCard>
 
-          <SectionCard title="Recent Payments" subtitle="Latest payment activity">
+          <SectionCard title="Payment History" subtitle="All-time receipt and reversal entries">
             {paymentsData.length === 0 ? (
               <FinanceEmptyState message="No payments recorded yet." />
             ) : (
               <FinanceTable
-                columns={["Date", "Customer / Job", "Payment", "Method", "Reference", "Remaining Balance", "Notes"]}
+                columns={["Date", "Customer / Job", "Payment", "Method", "Reference", "Current Invoice Balance", "Notes", "Status"]}
                 rows={paymentsData}
                 renderRow={row => (
                   <tr key={row.id} style={{ borderBottom: "1px solid var(--admin-border)" }}>
                     <td style={{ padding: "12px" }}>{fmtDate(row.date)}</td>
                     <td style={{ padding: "12px", fontWeight: 600 }}>{row.customerJob}</td>
                     <td style={{ padding: "12px" }}>{fmtMoney(row.amount)}</td>
-                    <td style={{ padding: "12px", color: "var(--admin-muted)" }}>{row.method}</td>
+                    <td style={{ padding: "12px", color: "var(--admin-muted)" }}>{formatPaymentMethodDisplay(row.method)}</td>
                     <td style={{ padding: "12px", color: "var(--admin-muted)" }}>{row.reference || "-"}</td>
-                    <td style={{ padding: "12px" }}>{fmtMoney(row.remainingBalance)}</td>
+                    <td style={{ padding: "12px" }}>{row.remainingBalance == null ? "-" : fmtMoney(row.remainingBalance)}</td>
                     <td style={{ padding: "12px", color: "var(--admin-muted)" }}>{row.notes || "-"}</td>
+                    <td style={{ padding: "12px" }}>{row.reversedAt
+                      ? <span>Reversed ({row.reversalReason})</span>
+                      : <button className="oak-button oak-button--outline" onClick={() => onReversePayment(row)}>Reverse Entry</button>}</td>
                   </tr>
                 )}
               />
@@ -1305,46 +1166,18 @@ function PaymentsView({
   );
 }
 
-function ReportsView() {
-  const averageMargin = lowMarginJobs.reduce((sum, job) => sum + job.grossMargin, 0) / Math.max(lowMarginJobs.length, 1);
+function FinanceReports({
+  summary, canViewExpenses, error,
+}: {
+  summary: FinanceOverviewSummary | null;
+  canViewExpenses: boolean;
+  error: string | null;
+}) {
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <SectionCard title="Low Margin Jobs" subtitle="Below 25% margin target">
-        <FinanceTable
-          columns={["Customer", "Job / Project", "Final Price", "Total Cost", "Gross Profit", "Gross Margin", "Status"]}
-          rows={lowMarginJobs}
-          renderRow={row => (
-            <tr key={`${row.customer}-${row.project}`} style={{ borderBottom: "1px solid var(--admin-border)" }}>
-              <td style={{ padding: "12px" }}>{row.customer}</td>
-              <td style={{ padding: "12px", color: "var(--admin-muted)" }}>{row.project}</td>
-              <td style={{ padding: "12px" }}>{fmtMoney(row.finalPrice)}</td>
-              <td style={{ padding: "12px" }}>{fmtMoney(row.totalCost)}</td>
-              <td style={{ padding: "12px" }}>{fmtMoney(row.grossProfit)}</td>
-              <td style={{ padding: "12px", fontWeight: 700, color: row.grossMargin < 0.25 ? "#A14B40" : "var(--admin-text)" }}>{pct(row.grossMargin)}</td>
-              <td style={{ padding: "12px" }}>{row.status}</td>
-            </tr>
-          )}
-        />
-      </SectionCard>
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(260px,1fr))", gap: 16 }}>
-        <SectionCard title="Open Invoices by Customer Type">
-          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            {[["Residential", financeJobs.filter(job => job.customerType === "Residential").length], ["Builder", financeJobs.filter(job => job.customerType === "Builder").length]].map(([label, count]) => (
-              <div key={String(label)} style={{ display: "flex", justifyContent: "space-between", gap: 12, padding: "12px 14px", borderRadius: 12, background: "var(--admin-card-soft)", border: "1px solid var(--admin-border)" }}>
-                <span style={{ color: "var(--admin-text)", fontWeight: 600 }}>{label}</span>
-                <span style={{ color: "var(--admin-muted)" }}>{count} invoices</span>
-              </div>
-            ))}
-          </div>
-        </SectionCard>
-        <SectionCard title="High-Level Profitability">
-          <div style={{ padding: "12px 14px", borderRadius: 12, background: "rgba(23,35,21,.06)", border: "1px solid rgba(23,35,21,.12)" }}>
-            <div style={{ fontSize: ".74rem", color: "var(--admin-muted)", fontWeight: 700 }}>Average gross margin</div>
-            <div style={{ fontSize: "1.5rem", fontWeight: 800, color: "var(--admin-text)", marginTop: 8 }}>{pct(averageMargin)}</div>
-          </div>
-        </SectionCard>
-      </div>
-    </div>
+    <SectionCard title="All-time finance report" subtitle={canViewExpenses ? "Billed by invoice date, cash by payment date and expenses by expense date." : "Billed by invoice date and cash by payment date."}>
+      {summary ? <OverviewKpiGrid summary={summary} canViewExpenses={canViewExpenses} />
+        : <FinanceEmptyState message={error || "Loading finance totals..."} />}
+    </SectionCard>
   );
 }
 
@@ -1361,13 +1194,20 @@ function FinanceDashboard({
   jobs: FrontendJob[];
   jobsLoading: boolean;
 }) {
-  const canViewExpenses = isExpenseRole(appRole);
+  const canViewExpenses = canAccessExpenses(appRole);
   const [receivablesState, setReceivablesState] = useState<FinanceReceivableRecord[]>([]);
   const [paymentsState, setPaymentsState] = useState<FinancePaymentRecord[]>([]);
   const [expensesState, setExpensesState] = useState<FinanceExpenseRecord[]>([]);
   const [revenueItemsState, setRevenueItemsState] = useState<FinanceRevenueRecord[]>([]);
   const [overviewSummary, setOverviewSummary] = useState<FinanceOverviewSummary | null>(null);
-  const [paymentDraft, setPaymentDraft] = useState<any | null>(null);
+  const [paymentDraft, setPaymentDraft] = useState<PaymentDraft | null>(null);
+  const [reversal, setReversal] = useState<{ payment: FinancePaymentRecord; reason: string } | null>(null);
+  const [reversalError, setReversalError] = useState("");
+  const [reversalSaving, setReversalSaving] = useState(false);
+  const [invoiceJobId, setInvoiceJobId] = useState("");
+  const [invoiceDrafts, setInvoiceDrafts] = useState<PreparedInvoiceDraft[]>([]);
+  const [invoiceDraftError, setInvoiceDraftError] = useState("");
+  const [invoiceDraftSaving, setInvoiceDraftSaving] = useState(false);
   const [expenseDraft, setExpenseDraft] = useState<ExpenseDraft | null>(null);
   const [paymentErrors, setPaymentErrors] = useState<string[]>([]);
   const [expenseErrors, setExpenseErrors] = useState<ExpenseDraftErrors>({});
@@ -1401,8 +1241,9 @@ function FinanceDashboard({
       .sort((left, right) => left.label.localeCompare(right.label)),
     [jobs]
   );
+  const quoteJobs = jobs.filter(job => job.schedule_type === "residential" && job.estimate_database_id);
   const receivableOptions = receivablesState
-    .filter(item => Number(item.balanceDue || 0) > 0)
+    .filter(isOpenReceivable)
     .map(item => ({
       key: item.invoiceId,
       customer: item.customer,
@@ -1421,6 +1262,8 @@ function FinanceDashboard({
 
   useEffect(() => {
     if (!canViewExpenses) {
+      setExpensesState([]);
+      setExpensesInitialized(false);
       setExpenseDraft(null);
       setExpenseErrors({});
       if (financeView === "expenses") {
@@ -1433,7 +1276,7 @@ function FinanceDashboard({
     setOverviewLoading(true);
     setOverviewError(null);
     try {
-      const summary = await fetchFinanceOverviewSummary();
+      const summary = await fetchFinanceOverviewSummary(appRole);
       setOverviewSummary(summary);
     } catch (error) {
       setOverviewSummary(null);
@@ -1483,7 +1326,7 @@ function FinanceDashboard({
     setExpensesError(null);
 
     try {
-      const snapshot = await fetchFinanceExpensesSnapshot();
+      const snapshot = await fetchFinanceExpensesSnapshot(appRole);
       setExpensesState(snapshot.expenses);
     } catch (error) {
       setExpensesState([]);
@@ -1494,9 +1337,10 @@ function FinanceDashboard({
   };
 
   useEffect(() => {
+    if (!canAccessFinance(appRole)) return;
     void refreshPaymentsData();
     void refreshOverviewSummary();
-  }, []);
+  }, [appRole]);
 
   useEffect(() => {
     if (!canViewExpenses || financeView !== "expenses" || expensesInitialized) {
@@ -1507,12 +1351,12 @@ function FinanceDashboard({
   }, [canViewExpenses, financeView, expensesInitialized]);
 
   useEffect(() => {
-    if (financeView !== "revenue" || revenueInitialized) {
+    if (!canAccessFinance(appRole) || financeView !== "revenue" || revenueInitialized) {
       return;
     }
 
     void refreshRevenueData();
-  }, [financeView, revenueInitialized]);
+  }, [appRole, financeView, revenueInitialized]);
 
   const openPaymentModal = (receivableKey = "") => {
     const selected = receivableOptions.find(item => item.key === receivableKey);
@@ -1525,7 +1369,7 @@ function FinanceDashboard({
 
   const handlePaymentDraftChange = (field: string, value: string) => {
     setPaymentErrors([]);
-    setPaymentDraft((current: any) => {
+    setPaymentDraft((current) => {
       if (!current) return current;
       if (field === "receivableKey") {
         const selected = receivableOptions.find(item => item.key === value);
@@ -1554,14 +1398,14 @@ function FinanceDashboard({
   };
 
   const savePayment = async () => {
-    if (!paymentDraft) return;
+    if (!paymentDraft || paymentSaving) return;
     const errors: string[] = [];
     const selected = receivableOptions.find(item => item.key === paymentDraft.receivableKey);
     const amount = Number(paymentDraft.amount);
     if (!selected) errors.push("Select a customer/job.");
     if (!paymentDraft.amount) errors.push("Enter a payment amount.");
-    if (paymentDraft.amount && amount <= 0) errors.push("Payment amount must be greater than 0.");
-    if (!paymentDraft.date) errors.push("Enter a payment date.");
+    if (paymentDraft.amount && !isValidMoneyAmount(paymentDraft.amount)) errors.push("Enter a positive amount with up to two decimal places.");
+    if (!isValidDateInput(paymentDraft.date)) errors.push("Enter a valid payment date.");
     if (errors.length > 0) {
       setPaymentErrors(errors);
       return;
@@ -1572,6 +1416,7 @@ function FinanceDashboard({
 
     try {
       await createPayment({
+        requestId: paymentDraft.requestId,
         invoiceId: selected.invoiceId,
         paymentDate: paymentDraft.date,
         amount,
@@ -1590,6 +1435,36 @@ function FinanceDashboard({
       setPaymentErrors([error instanceof Error ? error.message : "Unable to save payment."]);
     } finally {
       setPaymentSaving(false);
+    }
+  };
+
+  const saveReversal = async () => {
+    if (!reversal || reversalSaving || !reversal.reason.trim()) return;
+    setReversalSaving(true);
+    setReversalError("");
+    try {
+      await reversePayment(reversal.payment.id, reversal.reason);
+      setReversal(null);
+      await Promise.all([refreshPaymentsData(), refreshRevenueData(), refreshOverviewSummary()]);
+    } catch (error) {
+      setReversalError(error instanceof Error ? error.message : "Unable to reverse payment.");
+    } finally {
+      setReversalSaving(false);
+    }
+  };
+
+  const saveInvoiceDrafts = async () => {
+    if (!invoiceJobId || invoiceDraftSaving) return;
+    setInvoiceDraftSaving(true);
+    setInvoiceDraftError("");
+    setInvoiceDrafts([]);
+    try {
+      setInvoiceDrafts(await prepareInvoiceDrafts(invoiceJobId));
+      await refreshRevenueData();
+    } catch (error) {
+      setInvoiceDraftError(error instanceof Error ? error.message : "Unable to prepare invoice drafts.");
+    } finally {
+      setInvoiceDraftSaving(false);
     }
   };
 
@@ -1637,7 +1512,7 @@ function FinanceDashboard({
     setExpenseSaving(true);
 
     try {
-      await createExpense(payload);
+      await createExpense(appRole, payload);
       setExpenseDraft(null);
       setExpenseErrors({});
       await Promise.all([
@@ -1653,6 +1528,8 @@ function FinanceDashboard({
     }
   };
 
+  if (!canAccessFinance(appRole)) return null;
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
       <FinanceHeaderCard financeView={financeView} overdueWarningText={overdueWarningText} canViewExpenses={canViewExpenses} onFinanceViewChange={onFinanceViewChange} />
@@ -1661,7 +1538,7 @@ function FinanceDashboard({
         <>
           {overviewLoading ? (
             <SectionCard title="Loading Overview" subtitle="Fetching live finance totals from Supabase.">
-              <FinanceEmptyState message="Loading collected revenue, receivables, expenses, and profit..." />
+              <FinanceEmptyState message="Loading finance totals..." />
             </SectionCard>
           ) : overviewError ? (
             <SectionCard
@@ -1679,20 +1556,30 @@ function FinanceDashboard({
             <OverviewKpiGrid summary={overviewSummary as FinanceOverviewSummary} canViewExpenses={canViewExpenses} />
           ) : (
             <SectionCard title="Overview Totals" subtitle="All-time finance totals from Supabase.">
-              <FinanceEmptyState message="No collected payments, open receivables, or recorded expenses found yet." />
+              <FinanceEmptyState message={canViewExpenses ? "No collected payments, open receivables, or recorded expenses found yet." : "No collected payments or open receivables found yet."} />
             </SectionCard>
           )}
-          <div className="finance-snapshot-grid">
-            <OverviewPlaceholderCard title="Pipeline Health" subtitle="Live breakdown coming next" />
-            <OverviewPlaceholderCard title="Revenue Mix" subtitle="Live breakdown coming next" />
-            <OverviewPlaceholderCard title="Customer Split" subtitle="Live breakdown coming next" />
-          </div>
-          <NeedsAttentionSection />
         </>
       )}
 
       {financeView === "revenue" && (
-        <RevenueView
+        <>
+          <SectionCard title="Prepare Invoice Drafts" subtitle="Use the accepted residential quote and its recorded deposit terms. Issuance and financial closeout are pending approval.">
+            <label style={labelStyle} htmlFor="invoice-draft-job">Residential job</label>
+            <select className="finance-select" id="invoice-draft-job" value={invoiceJobId} disabled={invoiceDraftSaving}
+              onChange={event => { setInvoiceJobId(event.target.value); setInvoiceDrafts([]); setInvoiceDraftError(""); }}>
+              <option value="">{jobsLoading ? "Loading jobs..." : "Select a quote-linked job"}</option>
+              {quoteJobs.map(job => <option key={job.databaseId} value={job.databaseId}>{formatExpenseJobOption(job)}</option>)}
+            </select>
+            <button className="oak-button oak-button--primary" disabled={!invoiceJobId || invoiceDraftSaving}
+              onClick={() => void saveInvoiceDrafts()}>{invoiceDraftSaving ? "Preparing..." : "Prepare Drafts"}</button>
+            {invoiceDraftError && <p role="alert">{invoiceDraftError}</p>}
+            {invoiceDrafts.length > 0 && <ul aria-label="Prepared drafts">
+              {invoiceDrafts.map(draft => <li key={draft.invoice_id}>{draft.reference} ({draft.allocation}) {fmtMoney(draft.amount)}</li>)}
+            </ul>}
+          </SectionCard>
+          {!overviewLoading && overviewSummary && <OverviewKpiGrid summary={overviewSummary} canViewExpenses={false} />}
+          <RevenueView
           revenueItems={revenueItemsState}
           jobsById={jobsById}
           jobsLoading={jobsLoading}
@@ -1701,7 +1588,8 @@ function FinanceDashboard({
           onRetry={() => {
             void refreshRevenueData();
           }}
-        />
+          />
+        </>
       )}
       {financeView === "payments" && (
         <PaymentsView
@@ -1713,6 +1601,7 @@ function FinanceDashboard({
             void refreshPaymentsData();
           }}
           onOpenPaymentModal={openPaymentModal}
+          onReversePayment={payment => { setReversal({ payment, reason: "" }); setReversalError(""); }}
         />
       )}
       {financeView === "expenses" && canViewExpenses && (
@@ -1728,12 +1617,37 @@ function FinanceDashboard({
           onOpenExpenseModal={openExpenseModal}
         />
       )}
-      {financeView === "reports" && <ReportsView />}
+      {financeView === "reports" && <FinanceReports summary={overviewLoading ? null : overviewSummary} canViewExpenses={canViewExpenses} error={overviewError} />}
+      {reversal && (
+        <div className="finance-modal-overlay">
+          <div className="finance-modal-shell" role="dialog" aria-modal="true" aria-label="Reverse payment entry">
+            <div className="finance-modal-header">
+              <div>
+                <div className="finance-modal-title">Reverse payment entry</div>
+                <div className="finance-modal-subtitle">{fmtMoney(reversal.payment.amount)} for {reversal.payment.customerJob}. This corrects the ledger entry only.</div>
+              </div>
+            </div>
+            <div className="finance-modal-body">
+              <label style={labelStyle} htmlFor="payment-reversal-reason">Reason</label>
+              <textarea id="payment-reversal-reason" className="finance-payment-textarea" maxLength={500}
+                value={reversal.reason} disabled={reversalSaving}
+                onChange={event => setReversal({ ...reversal, reason: event.target.value })} />
+              {reversalError && <p role="alert">{reversalError}</p>}
+              <div className="finance-modal-actions">
+                <button className="oak-button oak-button--outline" disabled={reversalSaving} onClick={() => setReversal(null)}>Cancel</button>
+                <button className="oak-button oak-button--primary" disabled={!reversal.reason.trim() || reversalSaving}
+                  onClick={() => void saveReversal()}>Confirm Reversal</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
       {paymentDraft && (
         <AddPaymentModal
           receivableOptions={receivableOptions}
           draft={paymentDraft}
           errors={paymentErrors}
+          saving={paymentSaving}
           onChange={handlePaymentDraftChange}
           onClose={() => {
             if (paymentSaving) return;

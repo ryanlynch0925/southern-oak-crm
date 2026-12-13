@@ -78,6 +78,7 @@ export interface FrontendJobPhase {
   scheduled_date: string;
   scheduled_time: string;
   end_time?: string;
+  updated_at?: string | null;
   crew_id: string;
   work_order_number: string;
   day_capacity_used: number;
@@ -160,8 +161,10 @@ function isBuilderStep(step: string | null | undefined) {
 }
 
 function isBuilderJob(row: DatabaseJobRow) {
-  return row.customer?.customer_type === "builder"
-    || (row.schedule_events || []).some((event) => isBuilderStep(event.builder_step));
+  return !row.estimate_id && !row.purchase_order_number && (
+    !!row.builder_id || row.customer?.customer_type === "builder"
+    || (row.schedule_events || []).some(event => isBuilderStep(event.builder_step))
+  );
 }
 
 function getBuilderName(row: DatabaseJobRow) {
@@ -230,6 +233,7 @@ function buildScheduledBuilderPhase(event: DatabaseJobScheduleEventRow) {
     scheduled_date: event.scheduled_date,
     scheduled_time: normalizeTimeValue(event.start_time),
     end_time: normalizeTimeValue(event.end_time),
+    updated_at: event.updated_at,
     crew_id: event.crew_id || "",
     work_order_number: event.work_order_number || "",
     day_capacity_used: getCountsTowardCrew(phaseKey, event.crew_id) ? 1 : 0,
@@ -267,41 +271,6 @@ function buildBuilderPhases(events: DatabaseJobScheduleEventRow[]) {
   return sortBuilderPhases([...mergedStandardPhases, ...extraScheduledPhases]);
 }
 
-function getResidentialStatus(row: DatabaseJobRow, events: DatabaseJobScheduleEventRow[]) {
-  if (events.length > 0) {
-    return databaseStatusToCalendarStatus(events[0].status);
-  }
-
-  switch (row.status) {
-    case "completed":
-      return "Completed";
-    case "delayed":
-      return "Delayed";
-    case "cancelled":
-      return "Cancelled";
-    case "in_progress":
-      return "In Progress";
-    case "scheduled":
-      return "Scheduled";
-    case "unscheduled":
-    default:
-      return "Ready to Schedule";
-  }
-}
-
-function getBuilderStatus(row: DatabaseJobRow, phases: FrontendJobPhase[]) {
-  const activePhase = phases.find((phase) => !["Completed", "Cancelled"].includes(phase.status));
-  if (activePhase) {
-    return activePhase.status;
-  }
-
-  if (phases.length > 0 && phases.every((phase) => phase.status === "Completed")) {
-    return "Completed";
-  }
-
-  return getResidentialStatus(row, []);
-}
-
 function mapResidentialJob(row: DatabaseJobRow, events: DatabaseJobScheduleEventRow[]): FrontendJob {
   const customerName = formatCustomerName(row.customer) || row.job_name || "Job";
   const primaryEvent = events[0] || null;
@@ -330,7 +299,7 @@ function mapResidentialJob(row: DatabaseJobRow, events: DatabaseJobScheduleEvent
     day_capacity_used: primaryEvent?.crew_id ? 1 : 0,
     crew_id: primaryEvent?.crew_id || "",
     work_order_number: row.purchase_order_number || primaryEvent?.work_order_number || "",
-    status: getResidentialStatus(row, events),
+    status: databaseStatusToCalendarStatus(row.status),
     notes: primaryEvent?.notes || row.notes || row.description || "",
     last_reschedule_reason: primaryEvent?.last_reschedule_reason || "",
     created_from: "estimate",
@@ -367,8 +336,8 @@ function mapBuilderJob(row: DatabaseJobRow, events: DatabaseJobScheduleEventRow[
     estimated_duration: phases.length || 1,
     day_capacity_used: nextPhase?.day_capacity_used || 1,
     crew_id: nextPhase?.crew_id || "",
-    work_order_number: nextPhase?.work_order_number || "",
-    status: getBuilderStatus(row, phases),
+    work_order_number: "",
+    status: databaseStatusToCalendarStatus(row.status),
     notes: row.notes || row.description || "",
     last_reschedule_reason: nextPhase?.last_reschedule_reason || "",
     created_from: "builder",
@@ -379,8 +348,8 @@ function mapBuilderJob(row: DatabaseJobRow, events: DatabaseJobScheduleEventRow[
 export function databaseJobToFrontendJob(row: DatabaseJobRow, builders: JobBuilderReference[] = []) {
   const events = sortScheduleEvents(row.schedule_events || []);
   return isBuilderJob(row)
-    ? mapBuilderJob(row, events, builders)
-    : mapResidentialJob(row, events);
+    ? mapBuilderJob(row, events.filter(event => isBuilderStep(event.builder_step)), builders)
+    : mapResidentialJob(row, events.filter(event => !event.builder_step || event.builder_step === "residential_job"));
 }
 
 export function mapDatabaseJobsToFrontendJobs(rows: DatabaseJobRow[], builders: JobBuilderReference[] = []) {

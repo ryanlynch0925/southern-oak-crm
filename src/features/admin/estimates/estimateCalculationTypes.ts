@@ -134,3 +134,8 @@ export interface CalculateEstimatePricingInput {
   manualCostLines: ManualEstimateCostLineInput[];
   customerSummaryLines: EstimateCustomerSummaryLineInput[];
 }
+
+export interface OfficePricingResult {
+  finalCustomerPrice: number | null;
+  status: "complete" | "review_required";
+}

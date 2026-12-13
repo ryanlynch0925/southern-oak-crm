@@ -29,3 +29,11 @@ export function canAccessFinance(role: AppRole | null) {
 export function hasFullAccess(role: AppRole | null) {
   return !!role && FULL_ACCESS_ROLES.includes(role);
 }
+
+export function canManagePricing(role: AppRole | null) {
+  return hasFullAccess(role);
+}
+
+export function canAccessExpenses(role: AppRole | null) {
+  return hasFullAccess(role);
+}

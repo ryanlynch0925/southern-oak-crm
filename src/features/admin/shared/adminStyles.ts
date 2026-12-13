@@ -1,4 +1,6 @@
-﻿export const B = {
+﻿import type { CSSProperties } from "react";
+
+export const B = {
   dark: "#16130D",
   dark2: "#121A10",
   mid: "#16130D",
@@ -26,6 +28,6 @@ export const INP = {
   color: B.dark,
   outline: "none",
   boxSizing: "border-box",
-};
+} satisfies CSSProperties;
 
 export const labelStyle = { display: "block", fontSize: ".76rem", fontWeight: 700, color: B.dark, marginBottom: 4 };

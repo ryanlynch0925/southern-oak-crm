@@ -11,9 +11,10 @@ import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import Dashboard from "/src/adminFinanceDashboard.tsx";
 function Fixture() {
-  const [financeView, setView] = useState("revenue");
+  const owner = window.location.search === "?owner";
+  const [financeView, setView] = useState(owner ? "expenses" : "revenue");
   return React.createElement(Dashboard, {
-    appRole: "office", financeView, jobsLoading: false, onFinanceViewChange: setView,
+    appRole: owner ? "owner" : "office", financeView, jobsLoading: false, onFinanceViewChange: setView,
     jobs: [{ id: "quote-job", databaseId: "quote-job", schedule_type: "residential", estimate_database_id: "estimate",
       customer_name: "Synthetic Quote Customer", job_type: "Driveway", work_order_number: "PO-2027-0001" }],
   });
@@ -47,6 +48,12 @@ export const supabase = {
   },
   async rpc(name, args) {
     window.financeCalls.push([name, args]);
+    if (name === "record_business_expense") {
+      if (window.financeCalls.filter(([method]) => method === name).length === 1) {
+        return { error: { message: "Synthetic lost expense response" } };
+      }
+      return { data: "11111111-1111-1111-1111-111111111111" };
+    }
     if (name === "prepare_quote_invoice_drafts") {
       return { data: [{ invoice_id: "draft", reference: "DRAFT-27", allocation: "full", amount: 120 }] };
     }
@@ -85,7 +92,7 @@ test("office prepares drafts and retries and reverses a recorded receipt through
       },
       configureServer(vite) {
         vite.middlewares.use((request, response, next) => {
-          if (request.url !== "/finance-test") return next();
+          if (request.url !== "/finance-test" && request.url !== "/finance-test?owner") return next();
           response.setHeader("Content-Type", "text/html");
           response.end('<div id="root"></div><script type="module" src="/finance-fixture.js"></script>');
         });
@@ -127,4 +134,27 @@ test("office prepares drafts and retries and reverses a recorded receipt through
   assert.deepEqual(first, retry);
   assert.deepEqual(reverse, ["reverse_invoice_receipt", { payment_key: "receipt", reason: "Fixture correction" }]);
   assert.equal(await page.getByText(/cash less recorded expenses/i).count(), 0);
+
+  await t.test("owner retries without duplicating a save intent and can start an equal expense", async () => {
+    await page.goto(origin + "finance-test?owner");
+    const startExpense = async () => {
+      await page.getByRole("button", { name: "Add Expense", exact: true }).click();
+      await page.getByLabel("Category", { exact: true }).selectOption("material");
+      await page.getByLabel("Description", { exact: true }).fill("Synthetic expense");
+      await page.getByLabel("Amount", { exact: true }).fill("11.25");
+      await page.getByRole("button", { name: "Save Expense" }).click();
+    };
+    await startExpense();
+    await page.getByText(/Synthetic lost expense response/).waitFor();
+    await page.getByRole("button", { name: "Save Expense" }).click();
+    await page.getByRole("button", { name: "Save Expense" }).waitFor({ state: "hidden" });
+    await startExpense();
+    await page.getByRole("button", { name: "Save Expense" }).waitFor({ state: "hidden" });
+    const [first, retry, next] = await page.evaluate(() => window.financeCalls);
+    assert.equal(first[0], "record_business_expense");
+    assert.match(first[1].payload.request_id, /^[a-f0-9-]{36}$/);
+    assert.deepEqual(first, retry);
+    assert.notEqual(first[1].payload.request_id, next[1].payload.request_id);
+    assert.equal(next[1].payload.amount, first[1].payload.amount);
+  });
 });

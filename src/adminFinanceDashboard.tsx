@@ -1,4 +1,4 @@
-﻿import { useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
+﻿import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import {
   createExpense,
   createPayment,
@@ -617,8 +617,8 @@ function AddExpenseModal({
               <InlineFieldError message={errors.expenseDate} />
             </div>
             <div className="finance-payment-field">
-              <label style={labelStyle}>Category</label>
-              <select value={draft.category} onChange={(event) => onChange("category", event.target.value)} className="finance-select">
+              <label style={labelStyle} htmlFor="expense-category">Category</label>
+              <select id="expense-category" value={draft.category} onChange={(event) => onChange("category", event.target.value)} className="finance-select">
                 <option value="">Select a category</option>
                 {EXPENSE_CATEGORY_VALUES.map((category) => (
                   <option key={category} value={category}>{getExpenseCategoryLabel(category)}</option>
@@ -627,13 +627,13 @@ function AddExpenseModal({
               <InlineFieldError message={errors.category} />
             </div>
             <div className="finance-payment-field finance-payment-field--full">
-              <label style={labelStyle}>Description</label>
-              <input value={draft.description} onChange={(event) => onChange("description", event.target.value)} className="finance-payment-input" />
+              <label style={labelStyle} htmlFor="expense-description">Description</label>
+              <input id="expense-description" value={draft.description} onChange={(event) => onChange("description", event.target.value)} className="finance-payment-input" />
               <InlineFieldError message={errors.description} />
             </div>
             <div className="finance-payment-field">
-              <label style={labelStyle}>Amount</label>
-              <input type="text" inputMode="decimal" value={draft.amount} onChange={(event) => onChange("amount", event.target.value)} className="finance-payment-input" />
+              <label style={labelStyle} htmlFor="expense-amount">Amount</label>
+              <input id="expense-amount" type="text" inputMode="decimal" value={draft.amount} onChange={(event) => onChange("amount", event.target.value)} className="finance-payment-input" />
               <InlineFieldError message={amountError} />
             </div>
             <div className="finance-payment-field">
@@ -1223,6 +1223,8 @@ function FinanceDashboard({
   const [overviewError, setOverviewError] = useState<string | null>(null);
   const [paymentSaving, setPaymentSaving] = useState(false);
   const [expenseSaving, setExpenseSaving] = useState(false);
+  const expenseInFlight = useRef(false);
+  const expenseRequestIds = useRef(new Map<string, string>());
   const overdueCount = useMemo(
     () => receivablesState.filter(item => isPastDue(item.dueDate, Number(item.balanceDue || 0), item.status)).length,
     [receivablesState]
@@ -1262,6 +1264,7 @@ function FinanceDashboard({
 
   useEffect(() => {
     if (!canViewExpenses) {
+      expenseRequestIds.current.clear();
       setExpensesState([]);
       setExpensesInitialized(false);
       setExpenseDraft(null);
@@ -1384,6 +1387,7 @@ function FinanceDashboard({
   };
 
   const openExpenseModal = () => {
+    expenseRequestIds.current.clear();
     setExpenseDraft(getInitialExpenseDraft());
     setExpenseErrors({});
   };
@@ -1469,7 +1473,7 @@ function FinanceDashboard({
   };
 
   const saveExpense = async () => {
-    if (!expenseDraft) return;
+    if (!expenseDraft || expenseInFlight.current) return;
 
     const nextErrors: ExpenseDraftErrors = {};
     const amountError = getExpenseAmountError(expenseDraft.amount);
@@ -1497,22 +1501,27 @@ function FinanceDashboard({
 
     const amount = Number(expenseDraft.amount.trim());
 
-    const payload: CreateExpenseInput = {
+    const payload: Omit<CreateExpenseInput, "requestId"> = {
       jobId: expenseDraft.jobId || null,
       expenseDate: expenseDraft.expenseDate,
       category: expenseDraft.category as ExpenseCategory,
-      vendor: expenseDraft.vendor,
-      description: expenseDraft.description,
+      vendor: expenseDraft.vendor.trim(),
+      description: expenseDraft.description.trim(),
       amount,
-      paymentMethod: expenseDraft.paymentMethod,
-      receiptUrl: expenseDraft.receiptUrl,
-      notes: expenseDraft.notes,
+      paymentMethod: expenseDraft.paymentMethod.trim(),
+      receiptUrl: expenseDraft.receiptUrl.trim(),
+      notes: expenseDraft.notes.trim(),
     };
+    const intent = JSON.stringify(payload);
+    const requestId = expenseRequestIds.current.get(intent) ?? crypto.randomUUID();
+    expenseRequestIds.current.set(intent, requestId);
 
+    expenseInFlight.current = true;
     setExpenseSaving(true);
 
     try {
-      await createExpense(appRole, payload);
+      await createExpense(appRole, { ...payload, requestId });
+      expenseRequestIds.current.clear();
       setExpenseDraft(null);
       setExpenseErrors({});
       await Promise.all([
@@ -1521,9 +1530,10 @@ function FinanceDashboard({
       ]);
     } catch (error) {
       setExpenseErrors({
-        general: error instanceof Error ? error.message : "Unable to save expense.",
+        general: `${error instanceof Error ? error.message : "Unable to save expense."} Retry with the same details or check recorded expenses before entering it again.`,
       });
     } finally {
+      expenseInFlight.current = false;
       setExpenseSaving(false);
     }
   };
@@ -1668,7 +1678,8 @@ function FinanceDashboard({
           jobsLoading={jobsLoading}
           onChange={handleExpenseDraftChange}
           onClose={() => {
-            if (expenseSaving) return;
+            if (expenseInFlight.current) return;
+            expenseRequestIds.current.clear();
             setExpenseDraft(null);
             setExpenseErrors({});
           }}

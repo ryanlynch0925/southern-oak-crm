@@ -97,18 +97,23 @@ try {
   }
   if (process.argv.includes("--finance")) {
     file("supabase-sql/037_finance_integrity.sql");
+  }
+  if (process.argv.includes("--finance") || process.argv.includes("--asphalt")) {
+    file("supabase-sql/038_asphalt_inquiries.sql");
+    verifyHardeningUpgrade();
+  }
+  if (process.argv.includes("--finance")) {
     file("tests/finance.sql");
     file("supabase-sql/read_only_finance_audit.sql");
-    console.log("Finance assertions passed with migration 037");
+    console.log("Finance assertions passed on the final schema through migration 040");
     if (process.argv.includes("--operations")) {
       file("tests/operations.sql");
-      console.log("Operations assertions passed again after migration 037");
+      console.log("Operations assertions passed again on the final schema");
     }
   }
   if (process.argv.includes("--asphalt")) {
-    file("supabase-sql/038_asphalt_inquiries.sql");
     file("tests/asphalt.sql");
-    console.log("Asphalt assertions passed with migration 038");
+    console.log("Asphalt activation, authorized retries and estimate-to-job workflow passed on the final schema");
   }
   file("tests/intake.sql");
   console.log("Intake assertions passed on the final test schema");
@@ -127,6 +132,34 @@ try {
 } finally {
   if (started) run("pg_ctl", ["-D", data, "-m", "fast", "-w", "stop"]);
   rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+}
+
+function verifyHardeningUpgrade() {
+  sql(`
+    insert into customers (id, first_name) values (md5('rh02-customer')::uuid, 'Synthetic Upgrade');
+    insert into estimates (id, customer_id, job_type)
+      values (md5('rh02-estimate')::uuid, md5('rh02-customer')::uuid, 'asphalt');
+    insert into jobs (id, customer_id, job_name, job_type)
+      values (md5('rh02-job')::uuid, md5('rh02-customer')::uuid, 'Synthetic Upgrade', 'asphalt');
+    insert into expenses (id, job_id, expense_date, category, description, amount, created_at)
+      values (md5('rh02-expense')::uuid, md5('rh02-job')::uuid, '2026-07-10', 'material',
+        'Synthetic historical expense', 13.75, '2026-07-10 12:00:00+00');
+  `);
+  const before = sql(`select to_jsonb(e) from expenses e where id=md5('rh02-expense')::uuid`);
+  file("supabase-sql/039_public_asphalt_activation.sql");
+  file("supabase-sql/040_expense_integrity.sql");
+  assert.equal(sql(`select to_jsonb(e) - array['request_id','recorded_by'] from expenses e
+    where id=md5('rh02-expense')::uuid`), before);
+  assert.equal(sql(`select request_id is null and recorded_by is null from expenses where id=md5('rh02-expense')::uuid`), "t");
+  assert.equal(sql(`select job_type from estimates where id=md5('rh02-estimate')::uuid`), "asphalt");
+  assert.equal(sql(`select job_type from jobs where id=md5('rh02-job')::uuid`), "asphalt");
+  assert.equal(sql("select public_asphalt_intake_available()"), "f");
+  // Remove the synthetic upgrade rows before fixtures that require empty tables.
+  sql(`truncate public.expenses;
+    delete from public.jobs where id=md5('rh02-job')::uuid;
+    delete from public.estimates where id=md5('rh02-estimate')::uuid;
+    delete from public.customers where id=md5('rh02-customer')::uuid;`);
+  console.log("038-to-040 upgrade preserved legacy expense values, job linkage, and asphalt records");
 }
 
 async function concurrency() {
@@ -213,4 +246,24 @@ async function financeConcurrency() {
   assert.equal(sql("select count(*) || ':' || sum(amount) from payments"), "2:95.00");
   assert.equal(sql("select status || ':' || balance_due from invoice_payment_summary where invoice_id=md5('race-bill')::uuid"), "partial:5.00");
   console.log("Concurrent draft preparation, receipt replay and overpayment race passed");
+
+  const expense = (key, amount) => prefix + `
+    select record_business_expense(jsonb_build_object('request_id',md5('${key}')::uuid,
+      'expense_date',finance_business_date(),'category','material','description','Synthetic expense',
+      'job_id','${originalJob}'::uuid,'amount',${amount}));
+    select pg_sleep(0.2); commit;`;
+  const [first, retry] = await Promise.all([
+    asyncSql(expense("expense-retry", 11.25)), asyncSql(expense("expense-retry", 11.25)),
+  ]);
+  assert.match(first, /^[0-9a-f-]{36}$/);
+  assert.equal(first, retry);
+  assert.equal(await asyncSql(expense("expense-retry", 11.25)), first);
+  await assert.rejects(asyncSql(expense("expense-retry", 11.26)), error =>
+    /already used with different details/.test(error.stderr));
+  assert.notEqual(await asyncSql(expense("separate-equal-expense", 11.25)), first);
+  assert.equal(sql("select count(*) || ':' || sum(amount) from expenses"), "2:22.50");
+  assert.equal(await asyncSql(prefix + `
+    select total_revenue || ':' || total_expenses || ':' || net_profit from finance_dashboard_summary;
+    commit;`), "95.00:22.50:72.50");
+  console.log("Concurrent expense replay, changed-request rejection, equal legitimate expenses and reconciliation passed");
 }

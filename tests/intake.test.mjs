@@ -58,6 +58,7 @@ test("isolated intake browser", { timeout: 60000 }, async t => {
     }
     if (method === "mark_inquiry_followed_up") followed = true;
     const result = {
+      public_asphalt_intake_available: false,
       submit_contact_inquiry: true, submit_estimate_intake: id, save_estimate_photo: true,
       remove_estimate_photo: true, save_intake_feedback: true, mark_inquiry_followed_up: true,
       contact_inquiries: followed ? [] : [{ id, name: "Person", phone: "4045550100", message: "Test inquiry", created_at: "2026-01-01" }],

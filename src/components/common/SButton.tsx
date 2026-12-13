@@ -9,10 +9,11 @@ interface SButtonProps {
   v?: ButtonVariant;
   sm?: boolean;
   full?: boolean;
+  disabled?: boolean;
   style?: CSSProperties;
 }
 
-export default function SButton({ children, onClick, v = "primary", sm = false, full = false, style = {} }: SButtonProps) {
+export default function SButton({ children, onClick, v = "primary", sm = false, full = false, disabled = false, style = {} }: SButtonProps) {
   const padding = sm ? "6px 14px" : "10px 20px";
   const variants: Record<ButtonVariant, CSSProperties> = {
     primary: { background: B.bronze, color: B.white, border: "none" },
@@ -28,12 +29,14 @@ export default function SButton({ children, onClick, v = "primary", sm = false, 
     <button
       className={`oak-button oak-button--${v}`}
       onClick={onClick}
+      disabled={disabled}
       style={{
         padding,
         borderRadius: 6,
         fontSize: sm ? ".78rem" : ".88rem",
         fontWeight: 700,
-        cursor: "pointer",
+        cursor: disabled ? "not-allowed" : "pointer",
+        opacity: disabled ? 0.6 : undefined,
         fontFamily: "inherit",
         display: full ? "block" : "inline-block",
         width: full ? "100%" : undefined,

@@ -23,6 +23,8 @@ insert into customers(id, first_name, customer_type) values
   (md5('fin-quote-customer')::uuid, 'Quote fixture', 'residential'),
   (md5('fin-bill-customer')::uuid, 'Billing fixture', 'residential');
 insert into builders(id, name) values (md5('fin-builder')::uuid, 'Finance Builder Fixture');
+insert into jobs(id, customer_id, job_name, job_type)
+  values (md5('fin-expense-job')::uuid, md5('fin-bill-customer')::uuid, 'Expense fixture', 'driveway');
 insert into estimates(id, customer_id, job_type) values
   (md5('fin-quote')::uuid, md5('fin-quote-customer')::uuid, 'driveway');
 
@@ -152,14 +154,15 @@ end;
 $$;
 
 select set_config('request.jwt.claim.sub', md5('finance-owner')::uuid::text,true) as claim \gset
-select record_business_expense(jsonb_build_object('job_id',(select id from jobs where builder_id=md5('fin-builder')::uuid),
+select record_business_expense(jsonb_build_object('job_id',md5('fin-expense-job')::uuid,'request_id',md5('fin-expense')::uuid,
   'expense_date',finance_business_date(),'category','material','description','Fixture job expense','amount',6.75)) as expense \gset
-select record_business_expense(jsonb_build_object('expense_date',finance_business_date(),
+select record_business_expense(jsonb_build_object('expense_date',finance_business_date(),'request_id',gen_random_uuid(),
   'category','office','description','Fixture general expense','amount',1.25)) as overhead \gset
 select pg_temp.reject($sql$select record_business_expense('{"amount":0.001}')$sql$, 'Enter a positive%');
-select pg_temp.reject($sql$select record_business_expense('{"amount":12,"expense_date":"infinity","category":"office","description":"bad"}')$sql$, '%violates check constraint%');
-select pg_temp.reject($sql$select record_business_expense('{"amount":12,"expense_date":"2027-01-05","category":"office","description":"  "}')$sql$, '%violates check constraint%');
-select pg_temp.reject($sql$select record_business_expense('{"job_id":"00000000-0000-0000-0000-000000000001","amount":12,"expense_date":"2027-01-05","category":"office","description":"bad job"}')$sql$, '%violates foreign key constraint%');
+select pg_temp.reject($sql$select record_business_expense('{"amount":12}')$sql$, 'An expense request ID is required.');
+select pg_temp.reject($sql$select record_business_expense('{"request_id":"00000000-0000-0000-0000-000000000002","amount":12,"expense_date":"infinity","category":"office","description":"bad"}')$sql$, '%violates check constraint%');
+select pg_temp.reject($sql$select record_business_expense('{"request_id":"00000000-0000-0000-0000-000000000002","amount":12,"expense_date":"2027-01-05","category":"office","description":"  "}')$sql$, '%violates check constraint%');
+select pg_temp.reject($sql$select record_business_expense('{"request_id":"00000000-0000-0000-0000-000000000002","job_id":"00000000-0000-0000-0000-000000000001","amount":12,"expense_date":"2027-01-05","category":"office","description":"bad job"}')$sql$, '%violates foreign key constraint%');
 
 do $$
 declare actor text;
@@ -169,7 +172,18 @@ begin
     assert (select billed_total=140 and unpaid_balance=125 and total_revenue=15 and total_expenses=8 and net_profit=7
             from finance_dashboard_summary);
     assert (select count(*)=2 and count(job_id)=1 from expenses);
+    assert (select recorded_by=md5('finance-owner')::uuid and amount=6.75
+            and job_id=md5('fin-expense-job')::uuid from expenses where request_id=md5('fin-expense')::uuid);
+    perform pg_temp.reject('update expenses set amount=0.01, request_id=null, recorded_by=null','permission denied%');
+    perform pg_temp.reject('update expenses set notes=''modified''','permission denied%');
+    perform pg_temp.reject('delete from expenses','permission denied%');
+    perform pg_temp.reject('truncate expenses','permission denied%');
+    perform pg_temp.reject($q$delete from jobs where id=md5('fin-expense-job')::uuid$q$,
+      '%violates foreign key constraint "expenses_job_id_fkey"%');
   end loop;
+  perform pg_temp.reject($q$select record_business_expense(jsonb_build_object('job_id',md5('fin-expense-job')::uuid,
+    'request_id',md5('fin-expense')::uuid,'expense_date',finance_business_date(),'category','material',
+    'description','Fixture job expense','amount',6.75))$q$, 'This expense request was already used%');
 end;
 $$;
 
@@ -181,6 +195,7 @@ begin
   assert not exists (select from invoice_line_items);
   assert not exists (select from payments);
   assert not exists (select from expenses);
+  perform pg_temp.reject('select record_business_expense(null)','insufficient_privilege');
   perform pg_temp.reject('select prepare_quote_invoice_drafts(gen_random_uuid())','insufficient_privilege');
   perform pg_temp.reject('select reverse_invoice_receipt(gen_random_uuid(),''fixture'')','insufficient_privilege');
 end;
@@ -189,4 +204,5 @@ set local role anon;
 select pg_temp.reject('select * from finance_dashboard_summary','permission denied%');
 select pg_temp.reject('select * from invoice_line_items','permission denied%');
 select pg_temp.reject('select record_invoice_receipt(null,null,null,null,null,null,null)','permission denied%');
+select pg_temp.reject('select record_business_expense(null)','permission denied%');
 rollback;

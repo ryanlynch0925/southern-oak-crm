@@ -178,6 +178,7 @@ export interface CreatePaymentInput {
 }
 
 export interface CreateExpenseInput {
+  requestId: string;
   jobId?: string | null;
   expenseDate: string;
   category: ExpenseCategory;
@@ -544,7 +545,8 @@ export async function reversePayment(paymentId: string, reason: string) {
 
 export async function createExpense(role: AppRole | null, input: CreateExpenseInput) {
   if (!canAccessExpenses(role)) throw new Error("Expense access denied.");
-  const { error } = await supabase.rpc("record_business_expense", { payload: {
+  const { data, error } = await supabase.rpc("record_business_expense", { payload: {
+    request_id: input.requestId,
     job_id: input.jobId || null,
     expense_date: input.expenseDate,
     category: input.category,
@@ -556,4 +558,7 @@ export async function createExpense(role: AppRole | null, input: CreateExpenseIn
     notes: input.notes,
   }});
   if (error) throwFinanceServiceError("Unable to save expense", error);
+  if (typeof data !== "string" || !/^[0-9a-f-]{36}$/i.test(data)) {
+    throw new Error("Expense confirmation was unavailable.");
+  }
 }

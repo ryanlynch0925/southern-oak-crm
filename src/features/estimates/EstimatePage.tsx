@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import SButton from "../../components/common/SButton";
 import Pills from "../../components/common/Pills";
 import { B, INP } from "../../theme";
@@ -7,7 +7,7 @@ import type { Ticket } from "../tickets/ticketTypes";
 import { calcEst } from "./estimateCalculator";
 import { DP, getDecisionMeta, getInitialEstimateForm, NO_DECISION_FEEDBACK_OPTIONS, TYPES } from "./estimateConfig";
 import { PhotoPicker, PhotoTransfers } from "../intake/EstimatePhotos";
-import { submitPublicEstimate, saveFeedback } from "./estimateService";
+import { AsphaltIntakeUnavailableError, getPublicAsphaltAvailability, submitPublicEstimate, saveFeedback } from "./estimateService";
 import type { EstimateDecisionKey, EstimateResult } from "./estimateTypes";
 
 interface EstimatePageProps {
@@ -94,6 +94,7 @@ export default function EstimatePage({ onSubmitTicket, onUpdateTicket, onReturnH
   const [submitError,setSubmitError]=useState("");
   const [photos, setPhotos] = useState<File[]>([]);
   const [finished, setFinished] = useState(false);
+  const [asphaltAvailable, setAsphaltAvailable] = useState(false);
   const attempt = useRef<{ key: string; token: string; ticket: Ticket } | null>(null);
   const submittingRef = useRef(false);
   const F=(k,v)=>setForm(f=>({...f,[k]:v}));
@@ -101,6 +102,19 @@ export default function EstimatePage({ onSubmitTicket, onUpdateTicket, onReturnH
   const asphalt = form.type === "asphalt";
   const isSpecial=t=>["repair","block","columns"].includes(t);
   const progPct = step===0?0:(Math.min(step,4)/4)*100;
+
+  useEffect(() => {
+    let active = true;
+    if (step === 0) {
+      setAsphaltAvailable(false);
+      void getPublicAsphaltAvailability().then(available => {
+        if (active) setAsphaltAvailable(available);
+      }).catch(() => {
+        if (active) setAsphaltAvailable(false);
+      });
+    }
+    return () => { active = false; };
+  }, [step]);
 
   const resetEstimateFlow = () => {
     setPhotos([]);
@@ -205,8 +219,11 @@ export default function EstimatePage({ onSubmitTicket, onUpdateTicket, onReturnH
       if (decisionKey === "yes") {
         setShowEmailPreview(false);
       }
-    } catch {
-      setSubmitError("We couldn't confirm your request. Retry the same request here or call (404) 861-4594.");
+    } catch (error) {
+      if (error instanceof AsphaltIntakeUnavailableError) setAsphaltAvailable(false);
+      setSubmitError(error instanceof AsphaltIntakeUnavailableError
+        ? error.message
+        : "We couldn't confirm your request. Retry the same request here or call (404) 861-4594.");
     } finally {
       submittingRef.current = false;
       setIsSubmitting(false);
@@ -489,7 +506,7 @@ export default function EstimatePage({ onSubmitTicket, onUpdateTicket, onReturnH
           <h2 style={{fontSize:"1rem",fontWeight:700,color:B.dark,marginBottom:4}}>What type of project?</h2>
           <p style={{fontSize:".82rem",color:B.gray,marginBottom:14}}>Select the option that best fits your project.</p>
           <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginBottom:16}}>
-            {TYPES.filter(t => t.id !== "asphalt" || import.meta.env.MODE === "staging").map(t=><button type="button" key={t.id} aria-pressed={form.type===t.id} onClick={() => setForm(current => ({
+            {TYPES.filter(t => t.id !== "asphalt" || asphaltAvailable).map(t=><button type="button" key={t.id} aria-pressed={form.type===t.id} onClick={() => setForm(current => ({
               ...current,
               type: t.id,
               ...((current.type === "asphalt") !== (t.id === "asphalt") ? { thick: "ns", finish: "ns" } : {}),
@@ -497,7 +514,7 @@ export default function EstimatePage({ onSubmitTicket, onUpdateTicket, onReturnH
               <div style={{fontSize:".76rem",fontWeight:700,color:form.type===t.id?B.green:B.dark,lineHeight:1.3}}>{t.label}</div>
             </button>)}
           </div>
-          <SButton onClick={()=>{if(!form.type){alert("Please select a project type.");return;}go(1);}} full style={{fontSize:".95rem",padding:"12px 0"}}>Next: Project Details <i className="ti ti-arrow-right" style={{marginLeft:6,fontSize:13,verticalAlign:-2}} aria-hidden="true"/></SButton>
+          <SButton disabled={asphalt && !asphaltAvailable} onClick={()=>{if(!form.type){alert("Please select a project type.");return;}go(1);}} full style={{fontSize:".95rem",padding:"12px 0"}}>Next: Project Details <i className="ti ti-arrow-right" style={{marginLeft:6,fontSize:13,verticalAlign:-2}} aria-hidden="true"/></SButton>
         </div>}
 
         {step===1&&<div>

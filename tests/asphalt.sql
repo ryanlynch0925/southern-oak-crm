@@ -1,9 +1,11 @@
 begin;
 insert into auth.users(id,email) values
+(md5('asphalt-owner')::uuid,'owner@asphalt.invalid'),
 (md5('asphalt-admin')::uuid,'admin@asphalt.invalid'),
 (md5('asphalt-office')::uuid,'office@asphalt.invalid'),
 (md5('asphalt-field')::uuid,'field@asphalt.invalid');
 update profiles set role='admin' where id=md5('asphalt-admin')::uuid;
+update profiles set role='owner' where id=md5('asphalt-owner')::uuid;
 update profiles set role='office' where id=md5('asphalt-office')::uuid;
 update profiles set role='field' where id=md5('asphalt-field')::uuid;
 insert into crews(id,crew_number) values(md5('asphalt-crew')::uuid,'asphalt-fixture');
@@ -21,6 +23,39 @@ begin
 end;
 $$;
 set local role anon;
+do $$ begin
+  assert not public_asphalt_intake_available();
+  perform pg_temp.reject_asphalt($q$select submit_estimate_intake(
+    '{"name":"Disabled","job_type":" asphalt "}',gen_random_uuid())$q$, 'Public asphalt inquiries are unavailable.');
+  perform pg_temp.reject_asphalt($q$select submit_public_estimate(
+    '{"name":"Disabled","job_type":"asphalt"}')$q$, 'Public asphalt inquiries are unavailable.');
+  perform pg_temp.reject_asphalt($q$select set_public_asphalt_intake(true,'Unauthorized')$q$, 'permission denied%');
+end $$;
+
+set local role authenticated;
+do $$
+declare actor text;
+begin
+  foreach actor in array array['asphalt-admin','asphalt-office','asphalt-field'] loop
+    perform set_config('request.jwt.claim.sub',md5(actor)::uuid::text,true);
+    assert not public_asphalt_intake_available();
+    perform pg_temp.reject_asphalt($q$select set_public_asphalt_intake(true,'Unauthorized')$q$, 'insufficient_privilege');
+    perform pg_temp.reject_asphalt($q$select submit_public_estimate(
+      '{"name":"Disabled","job_type":"asphalt"}')$q$, 'Public asphalt inquiries are unavailable.');
+    perform pg_temp.reject_asphalt('select * from estimate_internal.public_asphalt_policy_history','permission denied%');
+  end loop;
+end $$;
+select set_config('request.jwt.claim.sub',md5('asphalt-owner')::uuid::text,true) as owner \gset
+select pg_temp.reject_asphalt($q$update estimate_internal.public_asphalt_policy set enabled=true$q$, 'permission denied%');
+select pg_temp.reject_asphalt($q$select set_public_asphalt_intake(true,' ')$q$, 'Select an availability state%');
+select set_public_asphalt_intake(true,'Synthetic isolated activation') as enabled \gset
+select set_public_asphalt_intake(true,'Synthetic no-op') as unchanged \gset
+
+set local role anon;
+do $$ begin assert public_asphalt_intake_available(); end $$;
+select submit_public_estimate('{"name":"Fixture","phone":"4045550188","job_type":"asphalt",
+  "notes":"Synthetic legacy request"}') as legacy \gset
+select set_config('fixture.legacy',:'legacy',true) as legacy_fixture \gset
 select submit_estimate_intake('{"name":"Fixture","phone":"4045550188","job_type":"asphalt","length_ft":20,"width_ft":12,
   "square_feet":240,"thickness_in":2.5,"notes":"Synthetic asphalt work"}',md5('asphalt-token')::uuid) as visit \gset
 select set_config('fixture.asphalt',:'visit',true) as fixture \gset
@@ -46,6 +81,54 @@ begin
   perform pg_temp.reject_asphalt(format('select list_estimate_photos(%L)',estimate_key), 'permission denied%');
 end;
 $$;
+
+set local role authenticated;
+select set_config('request.jwt.claim.sub',md5('asphalt-owner')::uuid::text,true) as owner \gset
+select set_public_asphalt_intake(false,'Synthetic deactivation') as disabled \gset
+set local role anon;
+do $$
+declare
+  modern uuid := current_setting('fixture.asphalt')::uuid;
+  legacy uuid := current_setting('fixture.legacy')::uuid;
+  token uuid := md5('asphalt-token')::uuid;
+  body jsonb := '{"name":"Fixture","phone":"4045550188","job_type":"asphalt","length_ft":20,"width_ft":12,
+    "square_feet":240,"thickness_in":2.5,"notes":"Synthetic asphalt work"}';
+  legacy_body jsonb := '{"name":"Fixture","phone":"4045550188","job_type":"asphalt",
+    "notes":"Synthetic legacy request"}';
+begin
+  assert not public_asphalt_intake_available();
+  assert submit_estimate_intake(body,token)=modern;
+  assert submit_public_estimate(legacy_body)=legacy;
+  perform pg_temp.reject_asphalt(format('select submit_public_estimate(%L)',body), 'Duplicate request');
+  perform pg_temp.reject_asphalt(format('select submit_estimate_intake(%L,gen_random_uuid())',legacy_body), 'Duplicate request');
+  perform pg_temp.reject_asphalt(format('select submit_estimate_intake(%L,gen_random_uuid())',
+    body || '{"notes":"New request"}'::jsonb), 'Public asphalt inquiries are unavailable.');
+  perform pg_temp.reject_asphalt(format('select submit_public_estimate(%L)',
+    legacy_body || '{"notes":"New legacy request"}'::jsonb), 'Public asphalt inquiries are unavailable.');
+  perform pg_temp.reject_asphalt(format('select remove_estimate_photo(%L,gen_random_uuid(),gen_random_uuid())',
+    legacy), 'Request unavailable');
+end $$;
+reset role;
+do $$ begin
+  assert (select count(*)=2 and bool_and(changed_by=md5('asphalt-owner')::uuid and changed_at is not null)
+    and bool_and(enabled is distinct from previous_enabled)
+    and count(*) filter (where enabled and reason='Synthetic isolated activation')=1
+    and count(*) filter (where not enabled and reason='Synthetic deactivation')=1
+    from estimate_internal.public_asphalt_policy_history);
+end $$;
+update estimate_internal.intake_requests set created_at=clock_timestamp()-interval '31 minutes'
+  where estimate_id=current_setting('fixture.asphalt')::uuid;
+set local role anon;
+do $$
+declare
+  modern uuid := current_setting('fixture.asphalt')::uuid;
+  token uuid := md5('asphalt-token')::uuid;
+begin
+  assert submit_estimate_intake('{"name":"Fixture","phone":"4045550188","job_type":"asphalt","length_ft":20,"width_ft":12,
+    "square_feet":240,"thickness_in":2.5,"notes":"Synthetic asphalt work"}',token)=modern;
+  perform pg_temp.reject_asphalt(format('select remove_estimate_photo(%L,%L,gen_random_uuid())',modern,token),
+    'Request unavailable');
+end $$;
 
 set local role authenticated;
 select set_config('request.jwt.claim.sub',md5('asphalt-office')::uuid::text,true) as office \gset

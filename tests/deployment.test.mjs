@@ -50,19 +50,32 @@ test("artifact guard blocks private files and privileged material", () => {
   }
 });
 
-test("only the gated deployment job has Pages write access", () => {
+test("verification stays deploy-free and both production jobs require the reviewed main SHA", () => {
+  const verification = readFileSync(".github/workflows/verify.yml", "utf8");
+  assert.match(verification, /^on:\n  pull_request:\n  push:\n  workflow_call:/m);
+  assert.match(verification, /permissions:\n  contents: read/);
+  assert.match(verification, /npm run verify/);
+  assert.match(verification, /test "\$\(git rev-parse HEAD\)" = "\$GITHUB_SHA"/);
+  assert.doesNotMatch(verification, /pages: write|id-token: write|actions\/(?:deploy-pages|upload-pages-artifact)|environment:|secrets\./);
+
   const workflow = readFileSync(".github/workflows/deploy.yml", "utf8");
+  assert.match(workflow, /^on:\n  workflow_dispatch:/m);
+  assert.doesNotMatch(workflow, /^  (?:push|pull_request|pull_request_target|workflow_run):/m);
   const [checks, release] = workflow.split("\n  production-build:");
   const [build, deploy] = release.split("\n  deploy:");
-  assert.match(checks, /npm run verify/);
+  assert.match(checks, /uses: \.\/\.github\/workflows\/verify\.yml/);
+  assert.doesNotMatch(checks, /secrets: inherit/);
   assert.doesNotMatch(checks + build, /pages: write|id-token: write|actions\/deploy-pages/);
   assert.match(build, /needs: verify/);
-  assert.match(build, /inputs.release_sha == github.sha/);
   for (const job of [build, deploy]) {
     assert.match(job, /github.event_name == 'workflow_dispatch'/);
     assert.match(job, /github.ref == 'refs\/heads\/main'/);
+    assert.match(job, /github.repository == 'ryanlynch0925\/southern-oak-crm'/);
+    assert.match(job, /inputs.release_sha == github.sha/);
     assert.match(job, /vars.APPROVED_RELEASE_SHA == github.sha/);
   }
+  assert.match(build, /environment: production-build/);
   assert.match(deploy, /needs: production-build/);
+  assert.match(deploy, /git ls-remote --exit-code/);
   assert.match(deploy, /name: github-pages/);
 });

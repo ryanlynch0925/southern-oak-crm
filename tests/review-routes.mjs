@@ -79,7 +79,7 @@ for (const [base, mode] of [["/southern-oak-crm/", "staging"], ["/", "release"]]
     assert.equal(await page.locator('meta[name="robots"]').count(), mode === "release" ? 0 : 1);
     // Use the actual link builder used after publication, with no live client.
     const server = await createServer({
-      configFile: false, envFile: false, base,
+      configFile: false, envDir: false, base,
       server: { middlewareMode: true, hmr: false, watch: null },
       plugins: [{
         name: "no-review-network", enforce: "pre",

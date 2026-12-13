@@ -3,9 +3,30 @@
 begin;
 set local plpgsql.check_asserts = on;
 do $$
+declare
+  boundary record;
+  session_day date;
+  business_day date;
 begin
   assert not exists (select from public.profiles) and not exists (select from public.customers)
     and not exists (select from public.estimate_rate_sets), 'Requires an empty test database';
+
+  -- Project fixed instants as current_date and the Georgia business date would.
+  for boundary in select * from (values
+    ('2026-12-13 01:06:00+00'::timestamptz, date '2026-12-12', true),
+    ('2026-12-13 05:00:00+00'::timestamptz, date '2026-12-13', false),
+    ('2026-07-13 01:06:00+00'::timestamptz, date '2026-07-12', true),
+    ('2026-07-13 04:00:00+00'::timestamptz, date '2026-07-13', false)
+  ) as cases(instant, expected_business_day, utc_is_ahead) loop
+    session_day := boundary.instant::date;
+    business_day := (boundary.instant at time zone 'America/New_York')::date;
+    assert business_day = boundary.expected_business_day;
+    assert (session_day - 1 >= business_day) =
+      (current_setting('TimeZone') = 'UTC' and boundary.utc_is_ahead),
+      'The old fixture must demonstrate the inclusive end-date mismatch at the UTC boundary';
+    assert business_day - 1 < boundary.expected_business_day,
+      'The Georgia-relative fixture must be expired in either session timezone';
+  end loop;
 end $$;
 
 insert into auth.users(id,email)
@@ -139,17 +160,27 @@ select publish_final_estimate(current_setting('test.eid')::uuid,pg_temp.calc(155
 select set_config('test.first', :'first',true);
 savepoint rate_expired;
 reset role;
--- Advance just the synthetic rate book's dates while preserving its active status.
+-- Expire just the synthetic rate book while preserving its active status.
 alter table estimate_rate_sets disable trigger estimate_rate_sets_lifecycle_guard;
-update estimate_rate_sets set effective_from=current_date-2,effective_to=current_date-1;
+with business_day as (
+  select (clock_timestamp() at time zone 'America/New_York')::date as today
+)
+update estimate_rate_sets set effective_from=today-2,effective_to=today-1
+from business_day where id=current_setting('test.book')::uuid;
 alter table estimate_rate_sets enable trigger estimate_rate_sets_lifecycle_guard;
 set local role authenticated;
 do $$ begin
   assert get_approved_estimate_price(current_setting('test.eid')::uuid)='{"status":"stale_approval","final_customer_price":null}';
-  assert get_public_final_estimate(current_setting('test.first'))->>'status'='published';
 end $$;
 select pg_temp.denied(format('select publish_final_estimate(%L,pg_temp.calc(155))',current_setting('test.eid')),
   'P0001','FINAL_ESTIMATE_VALIDATION: Pricing is stale. Request a new calculation and approval.');
+set local role anon;
+do $$
+declare quote jsonb := get_public_final_estimate(current_setting('test.first'));
+begin
+  assert quote->>'status'='published';
+  assert (quote->>'total_amount')::numeric=155;
+end $$;
 rollback to rate_expired;
 select upsert_estimate_actual_project_details(current_setting('test.eid')::uuid,'{"actual_thickness_in":5}');
 do $$ begin

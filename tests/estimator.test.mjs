@@ -20,7 +20,7 @@ test("final estimate panel enforces measurement, pricing and approval workflow",
     createRoot(document.body).render(<Fixture />);
   `;
   const api = "https://estimator.invalid";
-  const bundle = await build({ configFile: false, envFile: false, publicDir: false, logLevel: "error",
+  const bundle = await build({ configFile: false, envDir: false, publicDir: false, logLevel: "error",
     define: {
       "import.meta.env.VITE_SUPABASE_URL": JSON.stringify(api),
       "import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY": JSON.stringify("sb_publishable_" + "x".repeat(30)),

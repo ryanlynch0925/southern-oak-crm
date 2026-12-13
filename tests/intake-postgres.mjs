@@ -22,7 +22,7 @@ const opts = { env, encoding: "utf8", timeout: 60000 };
 const run = (name, args, input) => execFileSync(exe(name), args, { ...opts, input, stdio: name === "pg_ctl" ? "ignore" : "pipe" });
 const flags = ["-XqAtw", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", String(port), "-U", "postgres", "-d", "postgres"];
 const sql = query => run("psql", flags, query).trim();
-const file = path => run("psql", [...flags, "-f", path]);
+const file = (path, ...sessionArgs) => run("psql", [...flags, ...sessionArgs, "-f", path]);
 const asyncSql = query => promisify(execFile)(exe("psql"), [...flags, "-c", query], opts)
   .then(result => result.stdout.trim());
 const bootstrap = `
@@ -54,7 +54,7 @@ try {
   env.PGOPTIONS = "-c client_min_messages=warning -c plpgsql.check_asserts=on";
   writeFileSync(env.PGPASSFILE, "127.0.0.1:" + port + ":postgres:postgres:" +
     readFileSync(password, "utf8"), { mode: 0o600 });
-  console.log("Disposable PostgreSQL", sql("show server_version"));
+  console.log("Disposable PostgreSQL", sql("show server_version"), "default timezone:", sql("show TimeZone"));
   sql(bootstrap);
   for (const name of readdirSync("supabase-sql").sort()) {
     if (!/^\d{3}_.*\.sql$/.test(name) || Number(name.slice(0, 3)) > 33 || /^(009_|010_|011_enable)/.test(name)) continue;
@@ -112,8 +112,10 @@ try {
   }
   file("tests/intake.sql");
   console.log("Intake assertions passed on the final test schema");
-  file("tests/estimator.sql");
-  console.log("Estimator assertions passed");
+  for (const timezone of ["UTC", "America/New_York"]) {
+    file("tests/estimator.sql", "-c", `set time zone '${timezone}'`);
+    console.log(`Estimator assertions passed in ${timezone} (four controlled boundary cases, stale pricing, and issued quote validity)`);
+  }
   await concurrency();
   await acceptanceConcurrency();
   if (process.argv.includes("--finance")) await financeConcurrency();

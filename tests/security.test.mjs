@@ -14,7 +14,7 @@ const server = await createServer({
   cacheDir,
   optimizeDeps: { noDiscovery: true, include: [] },
   configFile: false,
-  envFile: false,
+  envDir: false,
   server: { middlewareMode: true, hmr: false, watch: null },
   plugins: [{
     name: "isolated-supabase",

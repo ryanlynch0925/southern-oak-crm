@@ -26,7 +26,7 @@ for (const mode of ["staging", "release"]) {
   test(`asphalt intake in ${mode}`, { timeout: 45000 }, async t => {
     const cacheDir = mkdtempSync(join(tmpdir(), "socc-asphalt-vite-"));
     const server = await createServer({
-      mode, cacheDir, configFile: false, envFile: false,
+      mode, cacheDir, configFile: false, envDir: false,
       server: { host: "127.0.0.1", port: 0, hmr: false },
       plugins: [{
         name: "asphalt-fixture",

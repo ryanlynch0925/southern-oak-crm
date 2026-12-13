@@ -22,7 +22,7 @@ const entry = `
 
 test("isolated intake browser", { timeout: 60000 }, async t => {
   const bundle = await build({
-    configFile: false, envFile: false, publicDir: false, logLevel: "error",
+    configFile: false, envDir: false, publicDir: false, logLevel: "error",
     define: {
       "import.meta.env.VITE_SUPABASE_URL": JSON.stringify(api),
       "import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY": JSON.stringify("sb_publishable_" + "x".repeat(30)),

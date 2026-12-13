@@ -69,7 +69,7 @@ export const supabase = {
 test("office prepares drafts and retries and reverses a recorded receipt through the finance UI", { timeout: 45000 }, async t => {
   const cacheDir = mkdtempSync(join(tmpdir(), "socc-finance-vite-"));
   const server = await createServer({
-    cacheDir, configFile: false, envFile: false,
+    cacheDir, configFile: false, envDir: false,
     server: { host: "127.0.0.1", port: 0, hmr: false },
     plugins: [{
       name: "finance-test-fixture",

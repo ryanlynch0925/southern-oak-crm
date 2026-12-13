@@ -1,7 +1,7 @@
 // Disposable PostgreSQL only. Never use a configured project, service or connection URL.
 import { execFile, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, appendFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, appendFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,14 +20,15 @@ const data = join(dir, "data");
 const password = join(dir, "password");
 const opts = { env, encoding: "utf8", timeout: 60000 };
 const run = (name, args, input) => execFileSync(exe(name), args, { ...opts, input, stdio: name === "pg_ctl" ? "ignore" : "pipe" });
-const flags = ["-XqAtw", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", String(port), "-U", "postgres", "-d", "postgres"];
+const connection = ["-h", "127.0.0.1", "-p", String(port), "-U", "postgres", "-w"];
+const psqlFlags = ["-XqAt", "-v", "ON_ERROR_STOP=1", ...connection];
+const flags = [...psqlFlags, "-d", "postgres"];
 const sql = query => run("psql", flags, query).trim();
 const file = (path, ...sessionArgs) => run("psql", [...flags, ...sessionArgs, "-f", path]);
-const asyncSql = query => promisify(execFile)(exe("psql"), [...flags, "-c", query], opts)
+const asyncSql = (query, database = "postgres") =>
+  promisify(execFile)(exe("psql"), [...psqlFlags, "-d", database, "-c", query], opts)
   .then(result => result.stdout.trim());
 const bootstrap = `
-create role authenticated;
-create role anon;
 create schema auth;
 create schema extensions;
 create extension pgcrypto with schema extensions;
@@ -39,6 +40,9 @@ grant usage on schema auth,public to authenticated,anon;
 alter default privileges in schema public grant all on tables to authenticated,anon;
 alter default privileges in schema public grant all on functions to authenticated,anon;
 `;
+const migrationPaths = max => readdirSync("supabase-sql").sort()
+  .filter(name => /^\d{3}_.*\.sql$/.test(name) && Number(name.slice(0, 3)) <= max && !/^(009_|010_|011_enable)/.test(name))
+  .map(name => join("supabase-sql", name));
 
 let started = false;
 try {
@@ -52,14 +56,11 @@ try {
   env.PGPASSFILE = join(dir, "pgpass");
   env.PGCLIENTENCODING = "UTF8";
   env.PGOPTIONS = "-c client_min_messages=warning -c plpgsql.check_asserts=on";
-  writeFileSync(env.PGPASSFILE, "127.0.0.1:" + port + ":postgres:postgres:" +
+  writeFileSync(env.PGPASSFILE, "127.0.0.1:" + port + ":*:postgres:" +
     readFileSync(password, "utf8"), { mode: 0o600 });
   console.log("Disposable PostgreSQL", sql("show server_version"), "default timezone:", sql("show TimeZone"));
-  sql(bootstrap);
-  for (const name of readdirSync("supabase-sql").sort()) {
-    if (!/^\d{3}_.*\.sql$/.test(name) || Number(name.slice(0, 3)) > 33 || /^(009_|010_|011_enable)/.test(name)) continue;
-    file(join("supabase-sql", name));
-  }
+  sql("create role authenticated; create role anon;" + bootstrap);
+  for (const path of migrationPaths(33)) file(path);
   file("supabase-sql/034_customer_intake.sql");
   file("tests/security.sql");
   console.log("Security assertions passed");
@@ -90,8 +91,6 @@ try {
     assert.equal(sql(audit), "");
     sql(`delete from jobs where id=${legacyJob}; delete from customers where id=${legacyCustomer};`);
     console.log("Legacy duplicate and mismatch detected; clean legacy job backfilled");
-    file("tests/operations.sql");
-    console.log("Operations assertions passed with migration 036");
     file("supabase-sql/read_only_operations_audit.sql");
     console.log("Operations audit executed");
   }
@@ -101,11 +100,14 @@ try {
   if (process.argv.includes("--finance") || process.argv.includes("--asphalt")) {
     file("supabase-sql/038_asphalt_inquiries.sql");
     verifyHardeningUpgrade();
+    if (process.argv.includes("--asphalt")) await verifyDatabaseRecovery();
+    file("supabase-sql/041_completed_work_history.sql");
+    console.log("Cumulative application fixture schema is at 041");
   }
   if (process.argv.includes("--finance")) {
     file("tests/finance.sql");
     file("supabase-sql/read_only_finance_audit.sql");
-    console.log("Finance assertions passed on the final schema through migration 040");
+    console.log("Finance assertions passed on the final schema through migration 041");
     if (process.argv.includes("--operations")) {
       file("tests/operations.sql");
       console.log("Operations assertions passed again on the final schema");
@@ -132,6 +134,74 @@ try {
 } finally {
   if (started) run("pg_ctl", ["-D", data, "-m", "fast", "-w", "stop"]);
   rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+}
+
+async function verifyDatabaseRecovery() {
+  const upgrade = "rh03_upgrade";
+  const restored = "rh03_restored";
+  const migration = "supabase-sql/041_completed_work_history.sql";
+  const db = (name, ...args) => run("psql", [...psqlFlags, "-d", name, ...args]).trim();
+  db("template1", "-c", "create database rh03_clean template template0");
+  const migrations = migrationPaths(41);
+  db("rh03_clean", "-c", bootstrap, ...migrations.flatMap(path => ["-f", path]));
+  assert.equal(db("rh03_clean", "-c", `
+    select not public_asphalt_intake_available()
+      and not exists(select from public.estimates)
+      and not exists(select from public.expenses)
+      and exists(select from pg_trigger where tgname='a_schedule_guard_completed_history');`), "t");
+  console.log("Fresh database installed", migrations.length, "numbered schema migrations through 041");
+
+  db("template1", "-c", "create database rh03_upgrade template postgres");
+  db(upgrade, "-f", "tests/database-recovery-seed.sql");
+
+  const baseline = db(upgrade, "-f", "tests/database-baseline.sql");
+  for (const finding of [
+    "duplicate residential schedule", "completed job missing completion timestamp",
+    "unlinked noncancelled invoice needs billing review", "accepted estimate without accepted publication",
+    "estimate-linked job differs from accepted estimate",
+  ]) assert.ok(baseline.includes(finding), finding);
+  // The accepted-estimate audit prints a bare row, unlike the labeled audits.
+  assert.match(baseline, /^[a-f0-9-]{36}\|[a-f0-9-]{36}\|accepted\|estimate_accepted\|/m);
+  console.log("040 reproduced completed event loss, cleared completion and premature acceptance/PO writes");
+  console.log("Operations, finance, accepted-estimate and release-history audits detected seeded findings");
+
+  const tables = ["customers", "estimates", "jobs", "schedule_events", "estimate_publications",
+    "invoices", "invoice_line_items", "payments", "expenses", "estimate_internal.publication_pricing_audit",
+    "estimate_internal.intake_requests", "estimate_internal.intake_files"];
+  const snapshot = name => tables.map(table => db(name, "-c", `
+    select count(*) || ':' || encode(sha256(convert_to(
+      coalesce(string_agg(entry::text, E'\\n' order by entry::text),''), 'UTF8')), 'hex')
+    from (select to_jsonb(row_data) as entry from ${table} row_data) entries;`));
+  const before = snapshot(upgrade);
+  db(upgrade, "-f", migration);
+  assert.deepEqual(snapshot(upgrade), before);
+  db(upgrade, "-f", "tests/database-recovery-check.sql");
+  console.log("Populated 040-to-041 upgrade preserved row counts and contents across", tables.length, "tables");
+
+  const office = db(upgrade, "-c", "select md5('recovery-office')::uuid");
+  const schedule = job => `
+    begin; set local role authenticated;
+    set local "request.jwt.claim.sub" = '${office}';
+    insert into schedule_events (job_id, crew_id, scheduled_date, start_time, end_time, builder_step)
+      values (md5('${job}')::uuid, md5('recovery-crew')::uuid, '2027-01-11', '08:00', '11:00', 'residential_job');
+    select pg_sleep(0.2); commit;`;
+  await Promise.all(["recovery-race-job-a", "recovery-race-job-b"].map(job => asyncSql(schedule(job), upgrade)));
+  assert.equal(db(upgrade, "-c", `select count(*) from schedule_events s join jobs j on j.id=s.job_id
+    where s.crew_id=md5('recovery-crew')::uuid and s.scheduled_date='2027-01-11'
+      and s.start_time='08:00' and s.end_time='11:00' and j.status='scheduled'`), "2");
+  console.log("Two concurrent overlapping assignments to the same crew committed; O08 remains blocked on policy");
+
+  const backup = join(dir, "rh03-synthetic.dump");
+  run("pg_dump", [...connection, "-d", upgrade, "-Fc", "-f", backup]);
+  db("template1", "-c", "create database rh03_restored template template0");
+  run("pg_restore", [...connection, "-d", restored, "--exit-on-error", "--single-transaction", backup]);
+  const snapshotCounts = snapshot(restored);
+  assert.deepEqual(snapshotCounts, snapshot(upgrade));
+  db(restored, "-f", "tests/database-recovery-check.sql");
+  console.log("Custom-format dump and isolated restore passed (" + statSync(backup).size + " bytes)");
+  console.log("Restored counts:", tables.map((table, index) =>
+    table + "=" + snapshotCounts[index].split(":")[0]).join(", "));
+  console.log("Restored attachment bytes, accepted quote/PO, WO, completion, finance and role checks passed");
 }
 
 function verifyHardeningUpgrade() {

@@ -24,13 +24,20 @@ const date = new Date().toISOString().slice(0, 10);
 const customer = { first_name: "Synthetic", last_name: "Residence" };
 const job = { id: "res-job", job_name: "Synthetic Residence", job_type: "driveway",
   purchase_order_number: "PO-2027-0001", status: "scheduled", customer };
+const finished = { ...job, id: "completed-job", job_name: "Completed Fixture Residence",
+  purchase_order_number: "PO-2027-0002", status: "completed", customer: { first_name: "Completed", last_name: "Fixture Residence" } };
 const lot = { id: "lot", job_name: "Fixture Builder", builder_id: "builder",
   community: "Fixture Community", lot_number: "12", status: "scheduled", job_type: "slab",
   customer: { first_name: "Fixture", company_name: "Fixture Builder", customer_type: "builder" } };
 const rows = [
   { id: "res-event", job_id: job.id, job, builder_step: "residential_job" },
   { id: "form", job_id: lot.id, job: lot, builder_step: "form_slab", work_order_number: "WO-2027-0001" },
-].map(item => ({ ...item, scheduled_date: date, start_time: "07:00:00", status: "scheduled", created_at: date }));
+  { id: "completed-event", job_id: finished.id, job: finished, builder_step: "residential_job", status: "completed" },
+  { id: "prep", job_id: lot.id, job: lot, builder_step: "slab_prep", work_order_number: "WO-2027-0002", status: "completed" },
+].map(item => ({ scheduled_date: date, start_time: "07:00:00", status: "scheduled", created_at: date, ...item }));
+const visibleRows = new URLSearchParams(location.search).has("history")
+  ? rows.filter(row => row.status === "completed")
+  : rows.filter(row => row.status !== "completed");
 window.fixtureWrites = 0;
 export const supabase = {
   channel() { const channel = { on: () => channel, subscribe: () => channel }; return channel; },
@@ -45,9 +52,9 @@ export const supabase = {
       then(resolve) {
         if (write) {
           window.fixtureWrites++;
-          return resolve({ error: { message: "Synthetic database failure", code: "P0001" } });
+          return resolve({ error: { message: "Completed schedule history cannot be changed or deleted.", code: "P4101" } });
         }
-        const list = table === "schedule_events" ? rows : [];
+        const list = table === "schedule_events" ? visibleRows : [];
         return resolve({ data: single ? list.find(row => row.id === id) : list, error: null });
       }
     };
@@ -107,9 +114,20 @@ test("field calendar and phase details have no mutation actions; staff write err
       assert.equal(await page.evaluate(() => window.fixtureWrites), 0);
     } else {
       await page.getByRole("button", { name: "Mark Completed" }).click();
-      await page.getByText(/Synthetic database failure/).waitFor();
+      await page.getByText(/Completed schedule history cannot be changed or deleted/).waitFor();
       assert.equal(await page.evaluate(() => window.fixtureWrites), 1);
       assert.equal(await page.getByText("Completed", { exact: true }).count(), 0);
+      await page.goto(origin + "operations-test?role=office&history=1");
+      await page.getByText("Completed Fixture Residence", { exact: true }).first().click();
+      await page.getByRole("heading", { name: "Completed Fixture Residence" }).waitFor();
+      assert.equal(await page.getByRole("button", { name: /Mark Completed|Mark Delayed|Reschedule Job/ }).count(), 0);
+      await page.getByRole("button", { name: "Back to Calendar" }).click();
+      await page.getByRole("button", { name: /Fixture Builder/ }).click();
+      await page.locator(".builder-workflow-row").filter({ hasText: "WO-2027-0002" })
+        .getByRole("button", { name: "View Details" }).click();
+      const modal = page.getByRole("dialog");
+      await modal.getByText("WO-2027-0002", { exact: true }).waitFor();
+      assert.equal(await modal.getByRole("button", { name: /^(Edit|Reschedule) Phase$/ }).count(), 0);
     }
     await page.close();
   }

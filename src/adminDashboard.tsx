@@ -3349,7 +3349,7 @@ function JobDetailView({ job, crews, onBack, onSaveJob, onOpenPhaseEdit, onOpenP
               <div className="job-detail-notes-copy">{job.notes || "-"}</div>
             </div>
           </Card>
-          {!readOnly && (
+          {!readOnly && job.status !== "Completed" && (
             <Card className="admin-section-card job-detail-card job-detail-actions-card">
               <div className="job-detail-section-title">Actions</div>
               <div className="job-detail-action-stack">
@@ -3400,7 +3400,7 @@ function JobDetailView({ job, crews, onBack, onSaveJob, onOpenPhaseEdit, onOpenP
                 </div>
                 <div className="builder-workflow-row-actions">
                   <Btn sm v="outline" onClick={() => onOpenPhaseDetails(job.id, phase.id)}>View Details</Btn>
-                  {!readOnly && <Btn sm v="outline" onClick={() => onOpenPhaseEdit(job.id, phase.id)}>{phase.scheduleEventDatabaseId ? "Edit Phase" : "Schedule Phase"}</Btn>}
+                  {!readOnly && job.status !== "Completed" && phase.status !== "Completed" && <Btn sm v="outline" onClick={() => onOpenPhaseEdit(job.id, phase.id)}>{phase.scheduleEventDatabaseId ? "Edit Phase" : "Schedule Phase"}</Btn>}
                 </div>
               </div>
             ))}
@@ -3760,9 +3760,11 @@ function BuilderPhaseDetailsModal({ detail, crews, profileDisplayNames = {}, onC
         <div className="job-detail-notes-copy">{detail.phase.notes || "-"}</div>
       </div>
       <div className="schedule-modal-actions" style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 18, flexWrap: "wrap" }}>
-        {!detail.phase.scheduleEventDatabaseId && onSchedule && <Btn v="green" onClick={onSchedule}>Schedule Phase</Btn>}
-        {!!detail.phase.scheduleEventDatabaseId && onEdit && <Btn v="outline" onClick={onEdit}>Edit Phase</Btn>}
-        {!!detail.phase.scheduleEventDatabaseId && onReschedule && <Btn v="green" onClick={onReschedule}>Reschedule Phase</Btn>}
+        {detail.phase.status !== "Completed" && <>
+          {!detail.phase.scheduleEventDatabaseId && onSchedule && <Btn v="green" onClick={onSchedule}>Schedule Phase</Btn>}
+          {!!detail.phase.scheduleEventDatabaseId && onEdit && <Btn v="outline" onClick={onEdit}>Edit Phase</Btn>}
+          {!!detail.phase.scheduleEventDatabaseId && onReschedule && <Btn v="green" onClick={onReschedule}>Reschedule Phase</Btn>}
+        </>}
       </div>
     </Modal>
   );
@@ -4892,13 +4894,14 @@ export default function AdminWorkspace({
     if (!canManageSchedule) return;
     const calendarJob = findCalendarJob(jobId);
     if (calendarJob) {
+      if (calendarJob.status === "Completed") return;
       if (calendarJob.schedule_type === "residential") {
         openResidentialRescheduleFromCalendarJob(calendarJob);
         return;
       }
 
       const phase = sortBuilderPhases(calendarJob.phases || []).find(item => item.id === phaseId);
-      if (!phase) return;
+      if (!phase || phase.status === "Completed") return;
       setPhaseDraftValidation(null);
       setPhaseDraft({
         ...phase,
@@ -4913,13 +4916,13 @@ export default function AdminWorkspace({
     }
 
     const job = jobs.find(item => item.id === jobId);
-    if (!job) return;
+    if (!job || job.status === "Completed") return;
     if (job.schedule_type === "residential") {
       openResidentialRescheduleFromJob(job);
       return;
     }
     const phase = sortBuilderPhases(job.phases || []).find(item => item.id === phaseId);
-    if (!phase) return;
+    if (!phase || phase.status === "Completed") return;
     setPhaseDraftValidation(null);
     setPhaseDraft({
       ...phase,

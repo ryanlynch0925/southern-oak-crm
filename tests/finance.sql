@@ -19,6 +19,20 @@ begin
 end;
 $$;
 
+create function pg_temp.reject_expense_job_fk(statement text) returns void language plpgsql as $$
+declare
+  failed_constraint text;
+begin
+  execute statement;
+  raise exception 'Fixture unexpectedly accepted: %', statement;
+exception when sqlstate '23503' then
+  get stacked diagnostics failed_constraint = constraint_name;
+  if failed_constraint is distinct from 'expenses_job_id_fkey' then
+    raise;
+  end if;
+end;
+$$;
+
 insert into customers(id, first_name, customer_type) values
   (md5('fin-quote-customer')::uuid, 'Quote fixture', 'residential'),
   (md5('fin-bill-customer')::uuid, 'Billing fixture', 'residential');
@@ -162,11 +176,16 @@ select pg_temp.reject($sql$select record_business_expense('{"amount":0.001}')$sq
 select pg_temp.reject($sql$select record_business_expense('{"amount":12}')$sql$, 'An expense request ID is required.');
 select pg_temp.reject($sql$select record_business_expense('{"request_id":"00000000-0000-0000-0000-000000000002","amount":12,"expense_date":"infinity","category":"office","description":"bad"}')$sql$, '%violates check constraint%');
 select pg_temp.reject($sql$select record_business_expense('{"request_id":"00000000-0000-0000-0000-000000000002","amount":12,"expense_date":"2027-01-05","category":"office","description":"  "}')$sql$, '%violates check constraint%');
-select pg_temp.reject($sql$select record_business_expense('{"request_id":"00000000-0000-0000-0000-000000000002","job_id":"00000000-0000-0000-0000-000000000001","amount":12,"expense_date":"2027-01-05","category":"office","description":"bad job"}')$sql$, '%violates foreign key constraint%');
+select pg_temp.reject_expense_job_fk($sql$select record_business_expense('{"request_id":"00000000-0000-0000-0000-000000000002","job_id":"00000000-0000-0000-0000-000000000001","amount":12,"expense_date":"2027-01-05","category":"office","description":"bad job"}')$sql$);
 
 do $$
-declare actor text;
+declare
+  actor text;
+  original_job jobs%rowtype;
+  original_expense expenses%rowtype;
 begin
+  select * into strict original_job from jobs where id=md5('fin-expense-job')::uuid;
+  select * into strict original_expense from expenses where request_id=md5('fin-expense')::uuid;
   foreach actor in array array['finance-owner','finance-admin'] loop
     perform set_config('request.jwt.claim.sub',md5(actor)::uuid::text,true);
     assert (select billed_total=140 and unpaid_balance=125 and total_revenue=15 and total_expenses=8 and net_profit=7
@@ -178,8 +197,12 @@ begin
     perform pg_temp.reject('update expenses set notes=''modified''','permission denied%');
     perform pg_temp.reject('delete from expenses','permission denied%');
     perform pg_temp.reject('truncate expenses','permission denied%');
-    perform pg_temp.reject($q$delete from jobs where id=md5('fin-expense-job')::uuid$q$,
-      '%violates foreign key constraint "expenses_job_id_fkey"%');
+    perform pg_temp.reject_expense_job_fk(format('delete from jobs where id=%L',original_job.id));
+    assert exists (
+      select from jobs j join expenses e on e.job_id=j.id
+      where j.id=original_job.id and e.id=original_expense.id
+        and j is not distinct from original_job and e is not distinct from original_expense
+    ), 'A rejected job deletion must preserve the original job, expense and association';
   end loop;
   perform pg_temp.reject($q$select record_business_expense(jsonb_build_object('job_id',md5('fin-expense-job')::uuid,
     'request_id',md5('fin-expense')::uuid,'expense_date',finance_business_date(),'category','material',

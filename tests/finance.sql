@@ -19,15 +19,17 @@ begin
 end;
 $$;
 
-create function pg_temp.reject_expense_job_fk(statement text) returns void language plpgsql as $$
+create function pg_temp.reject_expense_job_fk(statement text, allow_restrict boolean default false) returns void language plpgsql as $$
 declare
   failed_constraint text;
+  failed_state text;
 begin
   execute statement;
   raise exception 'Fixture unexpectedly accepted: %', statement;
-exception when sqlstate '23503' then
-  get stacked diagnostics failed_constraint = constraint_name;
-  if failed_constraint is distinct from 'expenses_job_id_fkey' then
+exception when sqlstate '23503' or sqlstate '23001' then
+  get stacked diagnostics failed_constraint = constraint_name, failed_state = returned_sqlstate;
+  if failed_constraint is distinct from 'expenses_job_id_fkey'
+    or (failed_state = '23001' and allow_restrict is not true) then
     raise;
   end if;
 end;
@@ -197,7 +199,7 @@ begin
     perform pg_temp.reject('update expenses set notes=''modified''','permission denied%');
     perform pg_temp.reject('delete from expenses','permission denied%');
     perform pg_temp.reject('truncate expenses','permission denied%');
-    perform pg_temp.reject_expense_job_fk(format('delete from jobs where id=%L',original_job.id));
+    perform pg_temp.reject_expense_job_fk(format('delete from jobs where id=%L',original_job.id), true);
     assert exists (
       select from jobs j join expenses e on e.job_id=j.id
       where j.id=original_job.id and e.id=original_expense.id
